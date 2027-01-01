@@ -31,8 +31,17 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <graph/graph.h>
+#include <graph/graph_g2d.h>
 
 #include "backends/backend_iface.h"
+
+/* Engine backbuffer accessors exported by libGLESv2 (gles_engine.h is not
+ * part of the staged SDK headers). */
+extern void* gles_engine_backbuffer(void);
+extern void  gles_engine_backbuffer_size(int* w, int* h);
+extern int   gles_engine_bitdepth(void);
+extern int   gles_engine_backbuffer_shm(void);
 
 #define EWOK_GLES_MAX_BATCH_VERTS 60000u /* <= PGL_DEF_MAX_VERTICES (100000) & G2D_PGL_MAX_VERTS */
 #define EWOK_GLES_TEX_CACHE_SLOTS 16u
@@ -143,6 +152,21 @@ typedef struct {
     uint32_t         icount, icap;
 } tex_batch_t;
 
+/* Per-node shaded-vertex scratch: shared mesh vertices are shaded once per
+ * node instead of once per referencing triangle (~5x fewer shade calls). */
+typedef struct {
+    sm_vec3_t pos;
+    sm_vec3_t nrm;
+    sm_vec3_t col;
+} gles_shaded_vert_t;
+
+/* Light directions normalized once per frame, not once per vertex. */
+typedef struct {
+    sm_vec3_t dir;
+    sm_vec3_t color;
+    float     intensity;
+} gles_norm_light_t;
+
 typedef struct {
     EGLDisplay       dpy;
     EGLConfig        cfg;
@@ -173,6 +197,13 @@ typedef struct {
     uint32_t         read_cap;
     uint8_t*         tex_rgba;
     uint32_t         tex_rgba_cap;
+
+    /* Direct-present canvas rectangle (zero CPU readback when blittable). */
+    ssc_present_target_t present;
+
+    /* Per-node shaded-vertex scratch (reused across nodes each frame). */
+    gles_shaded_vert_t* shade_scratch;
+    uint32_t            shade_cap;
 
     gles_tex_slot_t  tex_cache[EWOK_GLES_TEX_CACHE_SLOTS];
     uint64_t         frame_seq;
@@ -345,10 +376,39 @@ static inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
+/* Fast x^e for x in [0,1], e >= 0 (specular/fresnel terms): split x into
+ * mantissa+exponent, log2 via the atanh series on t=(m-1)/(m+1) (|t| <= 1/3)
+ * and 2^f via a degree-5 polynomial.  ~1e-4 relative error, no libm call. */
+static inline float fast_pow01(float x, float e) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    int32_t k = (int32_t)((v.u >> 23) & 0xFFu) - 127;
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;
+    float t = (v.f - 1.0f) / (v.f + 1.0f);
+    float t2 = t * t;
+    float log2m = 2.8853900817779268f * t *
+        (1.0f + t2 * (0.3333333333f + t2 * (0.2f + t2 * (0.1428571429f +
+                                                       t2 * 0.1111111111f))));
+    float y = e * ((float)k + log2m);
+    if (y < -126.0f) return 0.0f;
+    int32_t ki = (int32_t)y;
+    if ((float)ki > y) ki--;
+    float f = y - (float)ki;
+    float p = 1.0f + f * (0.6931471805599453f + f * (0.2402265069591007f +
+               f * (0.05550410866482158f + f * (0.009618129107628477f +
+               f * 0.0013333558146428443f))));
+    union { float f; uint32_t u; } r;
+    r.u = (uint32_t)(ki + 127) << 23;
+    return p * r.f;
+}
+
 static inline float srgb_encode(float v) {
     if (v <= 0.0f) return 0.0f;
     if (v >= 1.0f) return 1.0f;
-    return powf(v, 1.0f / 2.2f);
+    /* sqrt-based fit of v^(1/2.2): <=1% error over [0.15,1], avoids powf. */
+    return sqrtf(v) * (1.1373f + v * (-0.284f + 0.1467f * v));
 }
 
 static inline sm_vec3_t transform_normal(const sm_mat4_t* m, sm_vec3_t n) {
@@ -367,6 +427,7 @@ static inline float mat3_det(const sm_mat4_t* m) {
 }
 
 static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* mat,
+                              const gles_norm_light_t* lights, int nlights,
                               sm_vec3_t wp, sm_vec3_t wn, const ssc_vertex_t* v,
                               bool sample_tex_cpu) {
     sm_vec3_t base = mat->albedo;
@@ -408,7 +469,7 @@ static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* ma
     }
 
     if (mat->shade == SSC_SHADE_HOLOGRAM) {
-        float fresnel = powf(1.0f - clamp01(ndv), 2.2f);
+        float fresnel = fast_pow01(1.0f - clamp01(ndv), 2.2f);
         float scan = 0.72f + 0.28f * sinf(wp.y * 18.0f - scene->time_sec * 6.0f);
         float gain = (0.32f + 0.95f * fresnel) * scan;
         return sm_v3(clamp01(base.x * gain + mat->emissive.x),
@@ -436,10 +497,15 @@ static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* ma
         base.z * amb.z * diff_k + mat->emissive.z
     };
 
-    for (int li = 0; li < SSC_MAX_LIGHTS; ++li) {
-        const ssc_light_t* lt = &scene->lights[li];
-        if (!lt->enabled || lt->intensity <= 0.0f) continue;
-        sm_vec3_t L = sm_v3_norm(lt->direction);
+    sm_vec3_t f0 = {
+        0.04f + (base.x - 0.04f) * metallic,
+        0.04f + (base.y - 0.04f) * metallic,
+        0.04f + (base.z - 0.04f) * metallic
+    };
+
+    for (int li = 0; li < nlights; ++li) {
+        const gles_norm_light_t* lt = &lights[li];
+        sm_vec3_t L = lt->dir;
         float ndl = sm_v3_dot(wn, L);
         if (ndl <= 0.0f) continue;
         float d = ndl * lt->intensity;
@@ -451,12 +517,7 @@ static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* ma
             sm_vec3_t H = sm_v3_norm(sm_v3_add(L, V));
             float ndh = sm_v3_dot(wn, H);
             if (ndh > 0.0f) {
-                float s = powf(ndh, spec_exp) * spec_k * lt->intensity;
-                sm_vec3_t f0 = {
-                    0.04f + (base.x - 0.04f) * metallic,
-                    0.04f + (base.y - 0.04f) * metallic,
-                    0.04f + (base.z - 0.04f) * metallic
-                };
+                float s = fast_pow01(ndh, spec_exp) * spec_k * lt->intensity;
                 col.x += (0.55f + f0.x) * lt->color.x * s;
                 col.y += (0.55f + f0.y) * lt->color.y * s;
                 col.z += (0.55f + f0.z) * lt->color.z * s;
@@ -465,7 +526,8 @@ static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* ma
     }
 
     if (mat->rim_strength > 0.001f) {
-        float rim = powf(1.0f - clamp01(ndv), 3.0f) * mat->rim_strength;
+        float t = 1.0f - clamp01(ndv);
+        float rim = t * t * t * mat->rim_strength;
         col.x += scene->ambient_sky.x * rim;
         col.y += scene->ambient_sky.y * rim;
         col.z += scene->ambient_sky.z * rim;
@@ -551,14 +613,30 @@ static void draw_bg_and_grid(ewok_gles_state_t* st, const ssc_scene_t* scene,
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     if (scene->bg_top_argb != scene->bg_bottom_argb) {
-        const gles_col_vert_t quad[6] = {
-            { -1.0f,  1.0f, 0.999f, 1.0f, tr, tg, tb, 1.0f },
-            { -1.0f, -1.0f, 0.999f, 1.0f, br, bg, bb, 1.0f },
-            {  1.0f, -1.0f, 0.999f, 1.0f, br, bg, bb, 1.0f },
-            { -1.0f,  1.0f, 0.999f, 1.0f, tr, tg, tb, 1.0f },
-            {  1.0f, -1.0f, 0.999f, 1.0f, br, bg, bb, 1.0f },
-            {  1.0f,  1.0f, 0.999f, 1.0f, tr, tg, tb, 1.0f },
-        };
+        /* Split the fullscreen gradient quad into horizontal bands.  The
+         * gradient is linear in screen y (colors depend only on the top/bottom
+         * row), so lerped band edges reproduce the 2-triangle quad exactly.
+         * On tile-per-triangle rasterizers a single screen-filling triangle
+         * only engages one workgroup (measured ~7ms for the 2-tri bg quad);
+         * 32 bands give 64 independent workgroups instead. */
+        enum { BG_BANDS = 32 };
+        gles_col_vert_t quad[BG_BANDS * 6];
+        gles_col_vert_t* q = quad;
+        for (int b = 0; b < BG_BANDS; ++b) {
+            float t0 = (float)b / (float)BG_BANDS;
+            float t1 = (float)(b + 1) / (float)BG_BANDS;
+            float y0 = 1.0f - 2.0f * t0;
+            float y1 = 1.0f - 2.0f * t1;
+            float r0 = tr + (br - tr) * t0, g0 = tg + (bg - tg) * t0, b0 = tb + (bb - tb) * t0;
+            float r1 = tr + (br - tr) * t1, g1 = tg + (bg - tg) * t1, b1 = tb + (bb - tb) * t1;
+            q[0] = (gles_col_vert_t){ -1.0f, y0, 0.999f, 1.0f, r0, g0, b0, 1.0f };
+            q[1] = (gles_col_vert_t){ -1.0f, y1, 0.999f, 1.0f, r1, g1, b1, 1.0f };
+            q[2] = (gles_col_vert_t){  1.0f, y1, 0.999f, 1.0f, r1, g1, b1, 1.0f };
+            q[3] = q[0];
+            q[4] = q[2];
+            q[5] = (gles_col_vert_t){  1.0f, y0, 0.999f, 1.0f, r0, g0, b0, 1.0f };
+            q += 6;
+        }
         sm_mat4_t ident = sm_m4_identity();
         glUseProgram(st->prog_color);
         glUniformMatrix4fv(st->loc_color_mvp, 1, GL_FALSE, ident.m);
@@ -569,7 +647,7 @@ static void draw_bg_and_grid(ewok_gles_state_t* st, const ssc_scene_t* scene,
         glDisableVertexAttribArray(2);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(gles_col_vert_t), &quad[0].x);
         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(gles_col_vert_t), &quad[0].r);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDrawArrays(GL_TRIANGLES, 0, BG_BANDS * 6);
         stats->draw_calls++;
     }
 
@@ -655,6 +733,7 @@ static void ewok_gles_destroy(void* state) {
     tex_batch_free(&st->tex_batch);
     free(st->read_rgba);
     free(st->tex_rgba);
+    free(st->shade_scratch);
     free(st);
 }
 
@@ -776,11 +855,56 @@ static bool ewok_gles_resize(void* state, uint32_t width, uint32_t height) {
     return true;
 }
 
+/* Blit the engine's rendered backbuffer directly into the present target's
+ * canvas rectangle on the 2D engine.  The GPU framebuffer is top-down
+ * 0xAARRGGBB shm with opaque alpha (all raster kernels force alpha 255), so
+ * copying it verbatim is pixel-identical to the former readback + flip. */
+static bool ewok_gles_present_blt(ewok_gles_state_t* st, uint32_t width, uint32_t height) {
+    const ssc_present_target_t* t = &st->present;
+    if (!t->valid || !t->base || t->shm_id <= 0 ||
+        t->w != width || t->h != height ||
+        t->off_x < 0 || t->off_y < 0 ||
+        (uint32_t)t->off_x + width > t->canvas_w ||
+        (uint32_t)t->off_y + height > t->canvas_h)
+        return false;
+
+    int bw = 0, bh = 0;
+    uint32_t* bb = (uint32_t*)gles_engine_backbuffer();
+    gles_engine_backbuffer_size(&bw, &bh);
+    int bb_shm = gles_engine_backbuffer_shm();
+    if (!bb || bw <= 0 || bh <= 0 ||
+        (uint32_t)bw != width || (uint32_t)bh != height ||
+        gles_engine_bitdepth() != 32 || bb_shm <= 0)
+        return false;
+
+    graph_t src, dst;
+    graph_init(&src, bb, (int32_t)bw, (int32_t)bh);
+    src.shm_id = bb_shm;
+    graph_init(&dst, t->base, (int32_t)t->canvas_w, (int32_t)t->canvas_h);
+    dst.shm_id = t->shm_id;
+    if (graph_g2d_avaliable(&src) != 0 || graph_g2d_avaliable(&dst) != 0)
+        return false;
+    return graph_blt_g2d(&src, 0, 0, (int32_t)width, (int32_t)height, &dst,
+                         t->off_x, t->off_y, (int32_t)width, (int32_t)height) == 0;
+}
+
+static void ewok_gles_set_present_target(void* state, const ssc_present_target_t* target) {
+    ewok_gles_state_t* st = (ewok_gles_state_t*)state;
+    if (!st) return;
+    if (target) st->present = *target;
+    else memset(&st->present, 0, sizeof(st->present));
+}
+
 static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
                                    uint32_t* dst_argb, uint32_t width, uint32_t height,
                                    sdesk_frame_stats_t* out_stats) {
     ewok_gles_state_t* st = (ewok_gles_state_t*)state;
-    if (!st || !scene || !dst_argb || width == 0u || height == 0u) return false;
+    if (!st || !scene || width == 0u || height == 0u) return false;
+    /* dst_argb == NULL requests direct present into the target canvas. */
+    const bool direct_present = (dst_argb == NULL);
+    if (direct_present &&
+        (!st->present.valid || st->present.w != width || st->present.h != height))
+        return false;
     if (width != st->width || height != st->height) {
         if (!ewok_gles_resize(st, width, height)) return false;
     }
@@ -800,6 +924,18 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
 
     sm_mat4_t vp = scene_vp(&scene->camera, width, height);
     draw_bg_and_grid(st, scene, &vp, &stats);
+
+    /* Normalize light directions once per frame, not once per vertex. */
+    gles_norm_light_t norm_lights[SSC_MAX_LIGHTS];
+    int nlights = 0;
+    for (int li = 0; li < SSC_MAX_LIGHTS; ++li) {
+        const ssc_light_t* lt = &scene->lights[li];
+        if (!lt->enabled || lt->intensity <= 0.0f) continue;
+        norm_lights[nlights].dir = sm_v3_norm(lt->direction);
+        norm_lights[nlights].color = lt->color;
+        norm_lights[nlights].intensity = lt->intensity;
+        ++nlights;
+    }
 
     const ssc_node_t* nodes = scene->nodes ? scene->nodes : scene->inline_nodes;
     uint32_t ncount = scene->node_count;
@@ -821,7 +957,8 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
         bool is_add = mat->additive;
         bool is_alpha = (!is_add) && (mat->blend || opacity < 0.999f);
         bool neg_det = mat3_det(&world) < 0.0f;
-        bool use_texcol = st->texcol_ok && mat->texture && mat->texture->pixels &&
+        bool use_texcol = st->texcol_ok &&
+                          mat->texture && mat->texture->pixels &&
                           mat->texture->width > 0u && mat->texture->height > 0u;
 
         if (use_texcol && !is_alpha && !is_add) {
@@ -835,7 +972,7 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
                         const ssc_vertex_t* sv = &mesh->vertices[vi];
                         sm_vec3_t wp = sm_m4_mul_point(world, sv->pos);
                         sm_vec3_t wn = transform_normal(&world, sv->normal);
-                        sm_vec3_t lc = shade_vertex(scene, mat, wp, wn, sv, false);
+                        sm_vec3_t lc = shade_vertex(scene, mat, norm_lights, nlights, wp, wn, sv, false);
                         st->tex_batch.verts[vi] = (gles_tex_vert_t){
                             wp.x, wp.y, wp.z, 1.0f,
                             sv->u, sv->v,
@@ -859,17 +996,20 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
                         glActiveTexture(GL_TEXTURE0);
                         glBindTexture(GL_TEXTURE_2D, gl_tex);
                         glUniform1i(st->loc_texcol_tex, 0);
-                        glEnable(GL_DEPTH_TEST);
-                        glDepthFunc(GL_LESS);
-                        glDepthMask(GL_TRUE);
-                        glDisable(GL_BLEND);
-                        if (mat->double_sided) {
-                            glDisable(GL_CULL_FACE);
-                        } else {
-                            glEnable(GL_CULL_FACE);
-                            glCullFace(GL_BACK);
-                            glFrontFace(GL_CCW);
-                        }
+                        /* The fixed texcol raster kernel only implements imgui's
+                         * state: SRC_ALPHA over blend, no depth test, no culling.
+                         * This path is opaque-only (alpha=1), so SRC_ALPHA over is
+                         * a plain copy; matching that state keeps the draw on the
+                         * GPU instead of declining to the CPU interpreter. The
+                         * floor is the farthest surface and is staged first, so
+                         * painter's order holds without a depth buffer. */
+                        glDisable(GL_DEPTH_TEST);
+                        glDepthMask(GL_FALSE);
+                        glDisable(GL_CULL_FACE);
+                        glEnable(GL_BLEND);
+                        glBlendEquation(GL_FUNC_ADD);
+                        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                                            GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                         glEnableVertexAttribArray(0);
                         glEnableVertexAttribArray(1);
                         glEnableVertexAttribArray(2);
@@ -964,6 +1104,32 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
         uint32_t tris = mesh->index_count / 3u;
         if (!col_batch_reserve(target, tris * 3u)) continue;
 
+        /* Smooth-shaded meshes: transform + shade each unique vertex once,
+         * then assemble triangles from the cache (shared vertices used to
+         * be re-shaded for every referencing triangle). Flat shading needs
+         * per-face normals and keeps the inline path. */
+        gles_shaded_vert_t* cache = NULL;
+        if (!mat->flat && mesh->vertex_count > 0u) {
+            if (mesh->vertex_count > st->shade_cap) {
+                uint32_t ncap = st->shade_cap ? st->shade_cap : 1024u;
+                while (ncap < mesh->vertex_count) ncap *= 2u;
+                gles_shaded_vert_t* p = (gles_shaded_vert_t*)realloc(
+                    st->shade_scratch, (size_t)ncap * sizeof(*p));
+                if (p) { st->shade_scratch = p; st->shade_cap = ncap; }
+            }
+            if (mesh->vertex_count <= st->shade_cap) {
+                cache = st->shade_scratch;
+                for (uint32_t vi = 0; vi < mesh->vertex_count; ++vi) {
+                    const ssc_vertex_t* sv = &mesh->vertices[vi];
+                    gles_shaded_vert_t* cv = &cache[vi];
+                    cv->pos = sm_m4_mul_point(world, sv->pos);
+                    cv->nrm = transform_normal(&world, sv->normal);
+                    cv->col = shade_vertex(scene, mat, norm_lights, nlights,
+                                           cv->pos, cv->nrm, sv, true);
+                }
+            }
+        }
+
         gles_col_vert_t* out = target->data + target->count;
         for (uint32_t ti = 0; ti < tris; ++ti) {
             uint32_t idx[3];
@@ -973,31 +1139,32 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
             if (idx[0] >= mesh->vertex_count || idx[1] >= mesh->vertex_count || idx[2] >= mesh->vertex_count) {
                 continue;
             }
-            const ssc_vertex_t* sv0 = &mesh->vertices[idx[0]];
-            const ssc_vertex_t* sv1 = &mesh->vertices[idx[1]];
-            const ssc_vertex_t* sv2 = &mesh->vertices[idx[2]];
-
-            sm_vec3_t wp0 = sm_m4_mul_point(world, sv0->pos);
-            sm_vec3_t wp1 = sm_m4_mul_point(world, sv1->pos);
-            sm_vec3_t wp2 = sm_m4_mul_point(world, sv2->pos);
-
-            sm_vec3_t wn0, wn1, wn2;
-            if (mat->flat) {
-                sm_vec3_t fn = sm_v3_norm(sm_v3_cross(sm_v3_sub(wp1, wp0), sm_v3_sub(wp2, wp0)));
-                wn0 = wn1 = wn2 = fn;
+            if (cache) {
+                const gles_shaded_vert_t* a = &cache[idx[0]];
+                const gles_shaded_vert_t* b = &cache[idx[1]];
+                const gles_shaded_vert_t* c = &cache[idx[2]];
+                out[0] = (gles_col_vert_t){ a->pos.x, a->pos.y, a->pos.z, 1.0f, a->col.x, a->col.y, a->col.z, opacity };
+                out[1] = (gles_col_vert_t){ b->pos.x, b->pos.y, b->pos.z, 1.0f, b->col.x, b->col.y, b->col.z, opacity };
+                out[2] = (gles_col_vert_t){ c->pos.x, c->pos.y, c->pos.z, 1.0f, c->col.x, c->col.y, c->col.z, opacity };
             } else {
-                wn0 = transform_normal(&world, sv0->normal);
-                wn1 = transform_normal(&world, sv1->normal);
-                wn2 = transform_normal(&world, sv2->normal);
+                const ssc_vertex_t* sv0 = &mesh->vertices[idx[0]];
+                const ssc_vertex_t* sv1 = &mesh->vertices[idx[1]];
+                const ssc_vertex_t* sv2 = &mesh->vertices[idx[2]];
+
+                sm_vec3_t wp0 = sm_m4_mul_point(world, sv0->pos);
+                sm_vec3_t wp1 = sm_m4_mul_point(world, sv1->pos);
+                sm_vec3_t wp2 = sm_m4_mul_point(world, sv2->pos);
+
+                sm_vec3_t fn = sm_v3_norm(sm_v3_cross(sm_v3_sub(wp1, wp0), sm_v3_sub(wp2, wp0)));
+
+                sm_vec3_t c0 = shade_vertex(scene, mat, norm_lights, nlights, wp0, fn, sv0, true);
+                sm_vec3_t c1 = shade_vertex(scene, mat, norm_lights, nlights, wp1, fn, sv1, true);
+                sm_vec3_t c2 = shade_vertex(scene, mat, norm_lights, nlights, wp2, fn, sv2, true);
+
+                out[0] = (gles_col_vert_t){ wp0.x, wp0.y, wp0.z, 1.0f, c0.x, c0.y, c0.z, opacity };
+                out[1] = (gles_col_vert_t){ wp1.x, wp1.y, wp1.z, 1.0f, c1.x, c1.y, c1.z, opacity };
+                out[2] = (gles_col_vert_t){ wp2.x, wp2.y, wp2.z, 1.0f, c2.x, c2.y, c2.z, opacity };
             }
-
-            sm_vec3_t c0 = shade_vertex(scene, mat, wp0, wn0, sv0, true);
-            sm_vec3_t c1 = shade_vertex(scene, mat, wp1, wn1, sv1, true);
-            sm_vec3_t c2 = shade_vertex(scene, mat, wp2, wn2, sv2, true);
-
-            out[0] = (gles_col_vert_t){ wp0.x, wp0.y, wp0.z, 1.0f, c0.x, c0.y, c0.z, opacity };
-            out[1] = (gles_col_vert_t){ wp1.x, wp1.y, wp1.z, 1.0f, c1.x, c1.y, c1.z, opacity };
-            out[2] = (gles_col_vert_t){ wp2.x, wp2.y, wp2.z, 1.0f, c2.x, c2.y, c2.z, opacity };
             out += 3;
             target->count += 3u;
         }
@@ -1011,25 +1178,29 @@ static bool ewok_gles_render_scene(void* state, const ssc_scene_t* scene,
 
     glFinish();
 
-    /* Read back into caller's top-down 0xAARRGGBB buffer. */
-    uint32_t need_bytes = width * height * 4u;
-    if (need_bytes > st->read_cap) {
-        uint8_t* p = (uint8_t*)realloc(st->read_rgba, need_bytes);
-        if (!p) return false;
-        st->read_rgba = p;
-        st->read_cap = need_bytes;
-    }
-    glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, st->read_rgba);
+    if (direct_present) {
+        if (!ewok_gles_present_blt(st, width, height)) return false;
+    } else {
+        /* Read back into caller's top-down 0xAARRGGBB buffer. */
+        uint32_t need_bytes = width * height * 4u;
+        if (need_bytes > st->read_cap) {
+            uint8_t* p = (uint8_t*)realloc(st->read_rgba, need_bytes);
+            if (!p) return false;
+            st->read_rgba = p;
+            st->read_cap = need_bytes;
+        }
+        glReadPixels(0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, st->read_rgba);
 
-    const uint32_t row_bytes = width * 4u;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* src = st->read_rgba + (size_t)(height - 1u - y) * row_bytes;
-        uint32_t* dst = dst_argb + (size_t)y * width;
-        for (uint32_t x = 0; x < width; ++x) {
-            uint32_t r = src[x * 4u + 0u];
-            uint32_t g = src[x * 4u + 1u];
-            uint32_t b = src[x * 4u + 2u];
-            dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        const uint32_t row_bytes = width * 4u;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* src = st->read_rgba + (size_t)(height - 1u - y) * row_bytes;
+            uint32_t* dst = dst_argb + (size_t)y * width;
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t r = src[x * 4u + 0u];
+                uint32_t g = src[x * 4u + 1u];
+                uint32_t b = src[x * 4u + 2u];
+                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
         }
     }
 
@@ -1054,6 +1225,9 @@ const sdesk_backend_ops_t sdesk_backend_ewok_gles = {
     .create              = ewok_gles_create,
     .resize              = ewok_gles_resize,
     .render_scene        = ewok_gles_render_scene,
+    .acquire             = NULL,
+    .release             = NULL,
+    .set_present_target  = ewok_gles_set_present_target,
     .is_sokol_gfx_active = ewok_gles_is_sg_active,
     .destroy             = ewok_gles_destroy,
 };

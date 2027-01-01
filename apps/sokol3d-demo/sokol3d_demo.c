@@ -49,6 +49,7 @@
 #define BVH_OBJ_COUNT  (BVH_GRID_N * BVH_GRID_N)
 #define TOOLBAR_H      36
 #define STATUSBAR_H    28
+#define XAPP_TARGET_PERIOD_US 6000ull
 
 typedef struct {
     int32_t x, y, w, h;
@@ -835,6 +836,14 @@ typedef struct {
     ui_rect_t btn_aa;
     ui_rect_t btn_backend;
     ui_rect_t btn_pause;
+    /* HUD caching: ws_g is the persistent client canvas and the GPU present
+       only blits the view rect, so unchanged toolbar/status pixels survive
+       between repaints.  Redraw the toolbar only when its state or the canvas
+       changes, and the telemetry line at most a few times per second. */
+    int32_t   hud_shm;
+    int32_t   hud_w, hud_h;
+    uint64_t  hud_tool_sig;
+    uint64_t  hud_stat_us;
 } xapp_t;
 
 static xapp_t g_xapp;
@@ -858,17 +867,11 @@ static void draw_pill(graph_t* g, xapp_t* a, ui_rect_t r, const char* label, boo
     }
 }
 
-static void xapp_draw_hud(graph_t* g, xapp_t* a) {
-    demo_t* d = a->demo;
+/* Layout the toolbar button rects (used for hit-testing even when the cached
+ * toolbar pixels are not redrawn). */
+static void xapp_layout_hud(xapp_t* a, graph_t* g) {
     const int32_t w = g->w;
-    const int32_t h = g->h;
     const int32_t th = a->toolbar_h;
-    const int32_t sh = a->statusbar_h;
-
-    /* Top toolbar */
-    graph_fill_rect(g, 0, 0, w, th, 0xFF0F172Au);
-    graph_fill_rect(g, 0, th - 1, w, 1, 0xFF1E293Bu);
-
     int32_t pad = x_hidpi_size(6);
     int32_t gap = x_hidpi_size(5);
     int32_t x = pad;
@@ -880,63 +883,127 @@ static void xapp_draw_hud(graph_t* g, xapp_t* a) {
     for (int i = 0; i < SCENE_COUNT; ++i) {
         int32_t pw = x_hidpi_size(wide ? k_scene_pw[i] : 74);
         a->btn_scene[i] = (ui_rect_t){ x, py, pw, ph };
-        draw_pill(g, a, a->btn_scene[i], k_scene_names[i], d->scene_id == i);
         x += pw + gap;
     }
+    int32_t scene_end = x;
 
-    char buf[64];
     int32_t rx = w - pad;
     int32_t bw_pause = x_hidpi_size(54);
     a->btn_pause = (ui_rect_t){ rx - bw_pause, py, bw_pause, ph };
-    draw_pill(g, a, a->btn_pause, d->paused ? "Play" : "Pause", d->paused);
     rx -= bw_pause + gap;
 
-    snprintf(buf, sizeof(buf), "API:%s", d->binfo.id);
     int32_t bw_api = x_hidpi_size(72);
     a->btn_backend = (ui_rect_t){ rx - bw_api, py, bw_api, ph };
-    draw_pill(g, a, a->btn_backend, buf, d->binfo.gpu_accelerated);
     rx -= bw_api + gap;
 
-    snprintf(buf, sizeof(buf), "AA:%s", k_aa_names[d->aa]);
     int32_t bw_aa = x_hidpi_size(70);
     a->btn_aa = (ui_rect_t){ rx - bw_aa, py, bw_aa, ph };
-    draw_pill(g, a, a->btn_aa, buf, d->aa != SSC_AA_NONE);
     rx -= bw_aa + gap;
 
-    snprintf(buf, sizeof(buf), "Sh:%s", k_shade_names[d->shade_override]);
     int32_t bw_sh = x_hidpi_size(64);
     a->btn_shade = (ui_rect_t){ rx - bw_sh, py, bw_sh, ph };
-    if (a->btn_shade.x > x + gap) {
-        draw_pill(g, a, a->btn_shade, buf, d->shade_override != 0);
-    } else {
+    if (a->btn_shade.x <= scene_end + gap)
         a->btn_shade = (ui_rect_t){ 0, 0, 0, 0 };
+}
+
+static void xapp_draw_toolbar(graph_t* g, xapp_t* a) {
+    demo_t* d = a->demo;
+    const int32_t w = g->w;
+    const int32_t th = a->toolbar_h;
+
+    graph_fill_rect(g, 0, 0, w, th, 0xFF0F172Au);
+    graph_fill_rect(g, 0, th - 1, w, 1, 0xFF1E293Bu);
+
+    for (int i = 0; i < SCENE_COUNT; ++i) {
+        draw_pill(g, a, a->btn_scene[i], k_scene_names[i], d->scene_id == i);
     }
 
-    /* Bottom telemetry bar */
-    int32_t sy = h - sh;
-    graph_fill_rect(g, 0, sy, w, sh, 0xFF0F172Au);
-    graph_fill_rect(g, 0, sy, w, 1, 0xFF1E293Bu);
+    char buf[64];
+    draw_pill(g, a, a->btn_pause, d->paused ? "Play" : "Pause", d->paused);
+    snprintf(buf, sizeof(buf), "API:%s", d->binfo.id);
+    draw_pill(g, a, a->btn_backend, buf, d->binfo.gpu_accelerated);
+    snprintf(buf, sizeof(buf), "AA:%s", k_aa_names[d->aa]);
+    draw_pill(g, a, a->btn_aa, buf, d->aa != SSC_AA_NONE);
+    snprintf(buf, sizeof(buf), "Sh:%s", k_shade_names[d->shade_override]);
+    if (a->btn_shade.w > 0)
+        draw_pill(g, a, a->btn_shade, buf, d->shade_override != 0);
+}
 
-    char stat[220];
+static void xapp_format_stat(xapp_t* a, char* stat, size_t stat_sz) {
+    demo_t* d = a->demo;
     if (d->scene_id == 3) {
-        snprintf(stat, sizeof(stat),
+        snprintf(stat, stat_sz,
                  "%s | %u FPS (%.2fms) | %u tris | %u calls | BVH %u LOD %u | Drag:Orbit 1-4:Scene",
                  d->binfo.driver[0] ? d->binfo.driver : d->binfo.display_name,
                  d->fps, (double)d->last_stats.draw_us * 0.001,
                  d->last_stats.triangles_submitted, d->last_stats.draw_calls,
                  d->world_stats.submitted, d->world_stats.lod_nodes);
     } else {
-        snprintf(stat, sizeof(stat),
+        snprintf(stat, stat_sz,
                  "%s | %u FPS (%.2fms) | %u tris | %u calls | %ux%u | Drag:Orbit 1-4:Scene",
                  d->binfo.driver[0] ? d->binfo.driver : d->binfo.display_name,
                  d->fps, (double)d->last_stats.draw_us * 0.001,
                  d->last_stats.triangles_submitted, d->last_stats.draw_calls,
                  d->view_w, d->view_h);
     }
+}
+
+static void xapp_draw_status(graph_t* g, xapp_t* a, const char* stat) {
+    const int32_t w = g->w;
+    const int32_t sh = a->statusbar_h;
+    int32_t pad = x_hidpi_size(6);
+    int32_t sy = g->h - sh;
+
+    graph_fill_rect(g, 0, sy, w, sh, 0xFF0F172Au);
+    graph_fill_rect(g, 0, sy, w, 1, 0xFF1E293Bu);
     if (a->font) {
         graph_draw_text_font_align(g, pad + 2, sy, w - (pad + 2) * 2, sh,
                                    stat, a->font, a->stat_sz, 0xFF94A3B8u,
                                    FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER);
+    }
+}
+
+static uint64_t xapp_hud_tool_sig(xapp_t* a, graph_t* g) {
+    demo_t* d = a->demo;
+    uint64_t h = 1469598103934665603ull;
+    uint32_t vals[8] = {
+        (uint32_t)g->shm_id, (uint32_t)g->w, (uint32_t)g->h,
+        (uint32_t)d->scene_id, (uint32_t)d->paused, (uint32_t)d->aa,
+        (uint32_t)d->shade_override, (uint32_t)d->binfo.gpu_accelerated
+    };
+    for (int i = 0; i < 8; ++i) {
+        h ^= (uint64_t)vals[i];
+        h *= 1099511628211ull;
+    }
+    for (const char* p = d->binfo.id; *p; ++p) {
+        h ^= (uint64_t)(uint8_t)*p;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void xapp_sync_hud(graph_t* g, xapp_t* a) {
+    uint64_t now = sdesk_now_us();
+    bool fresh = (g->shm_id != a->hud_shm || g->w != a->hud_w || g->h != a->hud_h);
+    uint64_t sig = xapp_hud_tool_sig(a, g);
+    char stat[220];
+
+    if (fresh) {
+        a->hud_shm = g->shm_id;
+        a->hud_w = g->w;
+        a->hud_h = g->h;
+    }
+    if (fresh || sig != a->hud_tool_sig) {
+        xapp_layout_hud(a, g);
+        xapp_draw_toolbar(g, a);
+        xapp_format_stat(a, stat, sizeof(stat));
+        xapp_draw_status(g, a, stat);
+        a->hud_tool_sig = sig;
+        a->hud_stat_us = now;
+    } else if (now - a->hud_stat_us >= 250000ull) {
+        xapp_format_stat(a, stat, sizeof(stat));
+        xapp_draw_status(g, a, stat);
+        a->hud_stat_us = now;
     }
 }
 
@@ -957,8 +1024,17 @@ static void xapp_on_repaint(xwin_t* xwin, graph_t* g) {
     a->h = g->h;
 
     demo_update_scene(d);
-    uint32_t* dst = g->buffer + (size_t)a->toolbar_h * (size_t)g->w;
-    ssc_render(d->ctx, &d->scene, dst, &d->last_stats);
+    /* Present straight from the GPU render target into this window's canvas
+     * when the backend can blit it (no CPU readback/convert). */
+    ssc_present_target_t pt = {
+        .base = g->buffer, .shm_id = g->shm_id,
+        .canvas_w = (uint32_t)g->w, .canvas_h = (uint32_t)g->h,
+        .off_x = 0, .off_y = (int32_t)a->toolbar_h,
+        .w = vw, .h = vh,
+        .valid = (g->shm_id > 0)
+    };
+    ssc_set_present_target(d->ctx, &pt);
+    ssc_render(d->ctx, &d->scene, NULL, &d->last_stats);
 
     uint64_t now_us = sdesk_now_us();
     d->fps_frames++;
@@ -968,7 +1044,7 @@ static void xapp_on_repaint(xwin_t* xwin, graph_t* g) {
         d->fps_t0_us = now_us;
     }
 
-    xapp_draw_hud(g, a);
+    xapp_sync_hud(g, a);
 }
 
 static void xapp_on_event(xwin_t* xwin, xevent_t* ev) {
@@ -1072,8 +1148,15 @@ static void xapp_on_loop(void* p) {
         if (d->auto_orbit) d->yaw += dt * 0.35f;
     }
 
+    uint64_t t_rep = sdesk_now_us();
     xwin_repaint(xwin);
-    usleep(8000);
+    uint64_t t_aft = sdesk_now_us();
+    /* Adaptive pacing: fill the remaining time up to the target frame period
+       instead of a fixed sleep, so the frame rate tracks the render cost
+       without busy-spinning a core. */
+    uint64_t spent = t_aft - t_rep;
+    if (spent < XAPP_TARGET_PERIOD_US)
+        usleep((uint32_t)(XAPP_TARGET_PERIOD_US - spent));
 }
 
 static int run_ewok_xwin(demo_t* d, const char* req_backend) {

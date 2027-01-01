@@ -39,6 +39,13 @@ typedef struct sdesk_backend_ops {
     bool (*acquire)(void* state, ssc_frame_view_t* view);
     void (*release)(void* state);
 
+    /* Optional direct-present hook: backend may blit its render target into
+     * this canvas instead of reading it back into a caller buffer. Passing
+     * NULL clears the target. render_scene is called with dst_argb == NULL
+     * when the target matches the view; it returns false if it cannot
+     * present directly, and the caller then renders into its own buffer. */
+    void (*set_present_target)(void* state, const ssc_present_target_t* target);
+
     /* Returns true if `sokol_gfx.h` is active inside this backend. */
     bool (*is_sokol_gfx_active)(void* state);
 
