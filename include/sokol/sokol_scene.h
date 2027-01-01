@@ -191,6 +191,22 @@ void ssc_camera_set_orbit(ssc_camera_t* cam, sm_vec3_t target, float yaw, float 
 int ssc_scene_add_node(ssc_scene_t* scene, const ssc_mesh_t* mesh, ssc_material_t mat);
 void ssc_scene_clear_nodes(ssc_scene_t* scene);
 
+/* Hardware present target: a sub-rectangle of a shared-memory canvas that a
+ * GPU backend may blit directly from its render target, skipping the CPU
+ * readback/convert pass. Set on a context with ssc_set_present_target; the
+ * next ssc_render presents into it when the backend supports direct present
+ * and the requested view size matches the target rectangle. */
+typedef struct ssc_present_target {
+    uint32_t* base;       /* top-left of the whole canvas */
+    int32_t   shm_id;     /* canvas shared-memory id (> 0 when blittable) */
+    uint32_t  canvas_w, canvas_h;
+    int32_t   off_x, off_y; /* target rectangle inside the canvas */
+    uint32_t  w, h;         /* target rectangle size */
+    bool      valid;
+} ssc_present_target_t;
+
+void ssc_set_present_target(sdesk_ctx_t* ctx, const ssc_present_target_t* target);
+
 /* Render the scene using the context's active backend into `out_argb`
  * (or ctx's internal framebuffer when `out_argb == NULL`). */
 bool ssc_render(sdesk_ctx_t* ctx, const ssc_scene_t* scene, uint32_t* out_argb,

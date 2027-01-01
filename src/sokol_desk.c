@@ -32,6 +32,7 @@ struct sdesk_ctx {
     sdesk_frame_stats_t        pending_stats;
     sdesk_frame_cache_t        cache;
     sdesk_frame_use_t          frame_use; /* decision for the current submission */
+    ssc_present_target_t       present;   /* optional direct-present canvas rect */
 };
 
 /* Ordered by preferred hardware capability when SDESK_BACKEND_AUTO is used. */
@@ -313,6 +314,21 @@ int sdesk_format_caps_json(const sdesk_ctx_t* ctx, char* buf, uint32_t buf_cap) 
         (m & SDESK_CAP_DRM_RENDER) ? "true" : "false");
 }
 
+/* Publish a rendered frame into the direct-present canvas rectangle.
+ * Used on the REUSE path (the server may have rebuilt and cleared the
+ * canvas) and whenever the active backend has no native present support
+ * (SW NEON), so a present-target caller never sees an empty window. */
+static void present_copy_rows(const ssc_present_target_t* t, const uint32_t* pixels,
+                              uint32_t width) {
+    if (!t->base || !pixels || t->off_x < 0 || t->off_y < 0 ||
+        (uint32_t)t->off_x + t->w > t->canvas_w ||
+        (uint32_t)t->off_y + t->h > t->canvas_h) return;
+    for (uint32_t y = 0; y < t->h; ++y)
+        memcpy(t->base + (size_t)(t->off_y + (int32_t)y) * (size_t)t->canvas_w +
+                   (size_t)t->off_x,
+               pixels + (size_t)y * width, (size_t)width * sizeof(uint32_t));
+}
+
 static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
                      uint32_t* dst, sdesk_frame_stats_t* out_stats, bool copy_reused) {
     if (!ctx || ctx->pending || !scene || !scene->nodes ||
@@ -328,36 +344,74 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
             (m->index_count && (!!m->indices == !!m->indices32))) return false;
     }
     const uint64_t start = sdesk_now_us();
+    const bool present = ctx->present.valid &&
+                         ctx->present.w == ctx->width && ctx->present.h == ctx->height;
+    /* Native present goes straight into the canvas via the backend; without
+     * it the frame is rendered to memory and published with a row copy. */
+    const bool gpu_present = present && ctx->ops->set_present_target;
     ctx->frame_use = sdesk_frame_begin(&ctx->cache, scene, ctx->width, ctx->height);
     if (ctx->frame_use == SDESK_FRAME_REUSE) {
-        if (copy_reused) memcpy(dst, ctx->cache.pixels, (size_t)ctx->width * ctx->height * sizeof(*dst));
+        if (present) {
+            /* The window canvas may have been rebuilt (new shm, cleared to 0)
+             * since the last render — a resize drag triggers this on every
+             * event while the scene is still identical. Blit the cached frame
+             * into the present target so the canvas is never left empty. */
+            present_copy_rows(&ctx->present, ctx->cache.pixels, ctx->width);
+        } else if (copy_reused) {
+            uint32_t* reuse_dst = dst ? dst : ctx->fb_pixels;
+            memcpy(reuse_dst, ctx->cache.pixels, (size_t)ctx->width * ctx->height * sizeof(*reuse_dst));
+        }
         *out_stats = ctx->cache.stats;
         out_stats->draw_us = (uint32_t)(sdesk_now_us() - start);
         return true;
     }
     *out_stats = (sdesk_frame_stats_t){0};
-    if (!dst && !ctx->ops->acquire) dst = ctx->fb_pixels;
-    bool ok = ctx->ops->render_scene(ctx->backend_state, scene, dst, ctx->width, ctx->height, out_stats);
+    uint32_t* render_dst = dst;
+    if (!render_dst && !ctx->ops->acquire && !gpu_present) render_dst = ctx->fb_pixels;
+    if (gpu_present) ctx->ops->set_present_target(ctx->backend_state, &ctx->present);
+    bool ok = ctx->ops->render_scene(ctx->backend_state, scene, render_dst, ctx->width, ctx->height, out_stats);
     if (!ok) {
         /* A lost device, failed map or unsupported target must never publish a
          * partial frame. Stay on CPU until an explicit switch retries the GPU. */
+        if (gpu_present) ctx->ops->set_present_target(ctx->backend_state, NULL);
         sdesk_frame_invalidate(&ctx->cache);
         ctx->frame_use = SDESK_FRAME_RENDER;
         if (!ctx->ops->gpu_accelerated || !try_backend(ctx, &sdesk_backend_sw_neon)) return false;
         *out_stats = (sdesk_frame_stats_t){0};
-        return ctx->ops->render_scene(ctx->backend_state, scene, dst ? dst : ctx->fb_pixels,
-                                      ctx->width, ctx->height, out_stats);
+        render_dst = dst ? dst : ctx->fb_pixels;
+        if (!ctx->ops->render_scene(ctx->backend_state, scene, render_dst,
+                                    ctx->width, ctx->height, out_stats)) return false;
+        /* The software fallback has no native present: publish the frame
+         * into the requested canvas rectangle ourselves. */
+        if (present && !ctx->ops->set_present_target)
+            present_copy_rows(&ctx->present, render_dst, ctx->width);
+        return true;
     }
+    if (present && !gpu_present && render_dst)
+        present_copy_rows(&ctx->present, render_dst, ctx->width);
     /* Without a destination the pixels arrive in ssc_acquire. */
-    if (dst && ctx->frame_use == SDESK_FRAME_RETAIN)
-        sdesk_frame_store(&ctx->cache, dst, ctx->width, out_stats);
+    if (render_dst && ctx->frame_use == SDESK_FRAME_RETAIN)
+        sdesk_frame_store(&ctx->cache, render_dst, ctx->width, out_stats);
     return true;
+}
+
+void ssc_set_present_target(sdesk_ctx_t* ctx, const ssc_present_target_t* target) {
+    if (!ctx) return;
+    if (target && target->valid) ctx->present = *target;
+    else memset(&ctx->present, 0, sizeof(ctx->present));
 }
 
 bool sdesk_internal_render_scene(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
                                  uint32_t* out_argb, sdesk_frame_stats_t* out_stats) {
     sdesk_frame_stats_t stats;
-    if (!ctx || !dispatch(ctx, scene, out_argb ? out_argb : ctx->fb_pixels, &stats, true)) return false;
+    if (!ctx) return false;
+    uint32_t* dst = out_argb;
+    bool present = ctx->present.valid &&
+                   ctx->present.w == ctx->width && ctx->present.h == ctx->height;
+    /* Legacy contract: a NULL out_argb renders into the internal framebuffer
+     * unless a direct-present target can take the frame instead. */
+    if (!dst && !present) dst = ctx->fb_pixels;
+    if (!dispatch(ctx, scene, dst, &stats, true)) return false;
     if (out_stats) *out_stats = stats;
     return true;
 }
