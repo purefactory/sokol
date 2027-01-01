@@ -48,6 +48,9 @@ typedef struct sdesk_backend_ops {
 
 /* Built-in backend registrations. */
 extern const sdesk_backend_ops_t sdesk_backend_sw_neon;
+#if defined(DESK_OS_EWOKOS) && defined(SDESK_EWOK_GLES)
+extern const sdesk_backend_ops_t sdesk_backend_ewok_gles;
+#endif
 #ifdef SDESK_NATIVE_GPU
 extern const sdesk_backend_ops_t sdesk_backend_vulkan;
 extern const sdesk_backend_ops_t sdesk_backend_gles3;

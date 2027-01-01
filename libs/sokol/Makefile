@@ -6,16 +6,17 @@ else
 include $(PROJS_ROOT_DIR)/make.inc
 LIBSOKOL_DIR = ../..
 include ../../sources.mk
+include ../../ewok_gpu.mk
 SOKOL_STAGE ?= $(SDK_DIR)
-OBJDIR = $(ARCH)/$(HW)
-OBJS = $(patsubst src/%.c,$(OBJDIR)/%.o,$(SOKOL_CORE))
+OBJDIR = $(ARCH)/$(HW)$(if $(filter 1,$(SOKOL_EWOK_GLES)),_gpu,)
+OBJS = $(patsubst src/%.c,$(OBJDIR)/%.o,$(SOKOL_CORE) $(SOKOL_EWOK_GLES_SRCS))
 LIB = $(SOKOL_STAGE)/lib/libsokol.a
 .DEFAULT_GOAL := all
 all: $(LIB) install_headers
 
-$(OBJDIR)/%.o: ../../src/%.c ../../sources.mk Makefile
+$(OBJDIR)/%.o: ../../src/%.c ../../sources.mk ../../ewok_gpu.mk Makefile
 	@mkdir -p $(@D)
-	$(CC) $(SOKOL_INC) $(CFLAGS) -std=gnu11 -DDESK_OS_EWOKOS=1 $(SOKOL_BACKEND_FLAGS) -c $< -o $@
+	$(CC) $(SOKOL_INC) $(CFLAGS) -std=gnu11 -DDESK_OS_EWOKOS=1 $(SOKOL_BACKEND_FLAGS) $(SOKOL_EWOK_GLES_CFLAGS) -c $< -o $@
 
 # Native low-level sg_* ABI for apps that own a Vulkan device/swapchain.
 # Compile against sibling source headers, never require Vulkan for `all`.

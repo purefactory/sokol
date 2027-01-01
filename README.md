@@ -22,6 +22,30 @@ and the selected architecture's `make.rule`. Outputs are
 3D showcase app `$(SDK_DIR)/rootfs/apps/sokol3d-demo/sokol3d-demo` (runs
 natively on EwokOS `/dev/x` with zero `ewokos-desktop` dependency, and also
 under `ewokos-desktop` via `xdeskd`).
+
+### Automatic hardware GPU backend on real EwokOS boards
+
+On GPU-capable EwokOS targets (`PGL_G3D=yes` — Raspberry Pi 4 V3D 4.2,
+Raspberry Pi 5 V3D 7.1, Qualcomm 8gen3 Adreno, NVIDIA Orin Nano/NX GA10B,
+Moore Threads MTT E300, AMD Strix Halo), when `projects/opengl` has staged
+`libEGL.a` and `libGLESv2.a` into `$(SDK_DIR)/lib/`, `ewok_gpu.mk`
+automatically compiles `src/backends/backend_ewok_gles.c` (`-DSDESK_EWOK_GLES=1`)
+into `libsokol.a`. At runtime, `SDESK_BACKEND_AUTO`:
+
+1. Probes `g2d_get_version()` — targets with no 3D GPU offload (`ver=0` such as
+   QEMU `virt`, or `ver=21` VideoCore IV on Pi 3 / Pi Zero 2 W) decline with
+   zero EGL overhead and run on **`Sokol SW (AArch64 NEON)`**.
+2. On 3D-GPU targets, creates an offscreen EGL pbuffer surface, compiles
+   hardware-GPU-eligible GLSL ES 1.00 shaders (`gouraud_color` + `texcol`),
+   and verifies `glGpuActiveEWOK() != 0`. If the board GPU accepts the shaders,
+   rendering automatically runs on the hardware GPU with coalesced draw
+   batches; if the GPU is disabled or declines at runtime (e.g. Orin without
+   `GA10B_ENABLE=1`), it falls back automatically to **`Sokol SW (AArch64 NEON)`**.
+
+Pass `SOKOL_EWOK_GLES=0` to force a pure SW build or `SOKOL_EWOK_GLES=1` to
+force-include the GLES2 backend. On macOS / Linux / Unkernel hosts, build with
+`make host-gpu` / `SOKOL_GPU=1` for automatic Vulkan / Metal / WebGPU / GLES3
+hardware GPU selection.
 To test from another checkout without installing anything into that SDK,
 run from this directory:
 

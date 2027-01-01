@@ -42,6 +42,9 @@ static const sdesk_backend_ops_t* const k_backends[] = {
     &sdesk_backend_gles3,
     &sdesk_backend_metal,
 #endif
+#if defined(DESK_OS_EWOKOS) && defined(SDESK_EWOK_GLES)
+    &sdesk_backend_ewok_gles,
+#endif
     &sdesk_backend_sw_neon,
     &sdesk_backend_dummy,
 };
@@ -132,11 +135,12 @@ void sdesk_probe_hardware(sdesk_hw_caps_t* out_caps) {
         uint32_t ver = 0;
         if (g2d_get_version(&ver) == G2D_OK) {
             out_caps->gpu_ver = ver;
-            if (ver > 0u) out_caps->caps_mask |= SDESK_CAP_G2D_PGL3D;
+            /* ver == 21 is VideoCore IV (Pi3 / Pi Zero 2 W, no 3D CSD offload). */
+            if (ver > 0u && ver != 21u) out_caps->caps_mask |= SDESK_CAP_G2D_PGL3D;
         }
         uint32_t clk = 0;
         if (g2d_get_clock(&clk) == G2D_OK) {
-            out_caps->gpu_clock_mhz = clk;
+            out_caps->gpu_clock_mhz = (clk >= 1000000u) ? (clk / 1000000u) : clk;
         }
     }
 #endif
