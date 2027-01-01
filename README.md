@@ -15,9 +15,13 @@ in the parent project's build order. Build the library before desktop:
 make -C projects/sokol ARCH=aarch64 HW=virt
 ```
 
-`libs/sokol` and `bin/sokolbench` use `projects/make.inc` and the selected
-architecture's `make.rule`. Outputs are `$(SDK_DIR)/include/sokol/`,
-`$(SDK_DIR)/lib/libsokol.a` and `$(SDK_DIR)/rootfs/bin/sokolbench`.
+`libs/sokol`, `bin/sokolbench`, and `apps/sokol3d-demo` use `projects/make.inc`
+and the selected architecture's `make.rule`. Outputs are
+`$(SDK_DIR)/include/sokol/`, `$(SDK_DIR)/lib/libsokol.a`,
+`$(SDK_DIR)/rootfs/bin/sokolbench`, and the native EwokOS `libx` interactive
+3D showcase app `$(SDK_DIR)/rootfs/apps/sokol3d-demo/sokol3d-demo` (runs
+natively on EwokOS `/dev/x` with zero `ewokos-desktop` dependency, and also
+under `ewokos-desktop` via `xdeskd`).
 To test from another checkout without installing anything into that SDK,
 run from this directory:
 

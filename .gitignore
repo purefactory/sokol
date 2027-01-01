@@ -1,3 +1,4 @@
+.DS_Store
 /build/
 target/
 /libs/*/aarch64/
@@ -8,3 +9,7 @@ target/
 /bin/*/arm/
 /bin/*/riscv/
 /bin/*/x86/
+/apps/*/aarch64/
+/apps/*/arm/
+/apps/*/riscv/
+/apps/*/x86/

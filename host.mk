@@ -19,6 +19,9 @@ $(HOST_OUT)/test_sokol $(HOST_OUT)/test_world $(HOST_OUT)/test_pass $(HOST_OUT)/
 $(HOST_OUT)/sokolbench: $(LIBSOKOL_DIR)/bin/sokolbench/sokolbench.c $(HOST_OUT)/libsokol.a $(LIBSOKOL_HDRS)
 	$(HOST_CC) $(SOKOL_HOST_FLAGS) -I$(LIBSOKOL_DIR)/include $< $(HOST_OUT)/libsokol.a -lpthread -lm -o $@
 
+$(HOST_OUT)/sokol3d-demo: $(LIBSOKOL_DIR)/apps/sokol3d-demo/sokol3d_demo.c $(HOST_OUT)/libsokol.a $(LIBSOKOL_HDRS)
+	$(HOST_CC) $(SOKOL_HOST_FLAGS) -DSOKOL3D_DEMO_STANDALONE -I$(LIBSOKOL_DIR)/include $< $(HOST_OUT)/libsokol.a -lpthread -lm -o $@
+
 GPU_HOST_OUT = $(BUILD)/sdesk-$(shell uname -s | tr A-Z a-z)
 GPU_HOST_LIB = $(GPU_HOST_OUT)/release/libsdesk_gpu.a
 ifeq ($(shell uname -s),Darwin)
@@ -35,8 +38,9 @@ $(HOST_OUT)/test_sokol_gpu: $(LIBSOKOL_DIR)/tests/test_sokol_gpu.c
 $(HOST_OUT)/test_pass_gpu: $(LIBSOKOL_DIR)/tests/test_pass.c
 $(HOST_OUT)/test_frame_gpu: $(LIBSOKOL_DIR)/tests/test_frame.c
 $(HOST_OUT)/sokolbench-gpu: $(LIBSOKOL_DIR)/bin/sokolbench/sokolbench.c
-$(HOST_OUT)/test_sokol_gpu $(HOST_OUT)/test_pass_gpu $(HOST_OUT)/test_frame_gpu $(HOST_OUT)/sokolbench-gpu: $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) | $(HOST_OUT)
-	$(HOST_CC) $(SOKOL_HOST_FLAGS) $(GPU_CFLAGS) $(filter %.c %.o,$^) \
+$(HOST_OUT)/sokol3d-demo-gpu: $(LIBSOKOL_DIR)/apps/sokol3d-demo/sokol3d_demo.c
+$(HOST_OUT)/test_sokol_gpu $(HOST_OUT)/test_pass_gpu $(HOST_OUT)/test_frame_gpu $(HOST_OUT)/sokolbench-gpu $(HOST_OUT)/sokol3d-demo-gpu: $(GPU_HOST_SRCS) $(LIBSOKOL_HDRS) $(GPU_HOST_LIB) | $(HOST_OUT)
+	$(HOST_CC) $(SOKOL_HOST_FLAGS) -DSOKOL3D_DEMO_STANDALONE $(GPU_CFLAGS) $(filter %.c %.o,$^) \
 		$(GPU_HOST_LIB) $(GPU_HOST_LINK) -lpthread -lm -o $@
 
 .PHONY: test-sokol-gpu test-sokol-native
