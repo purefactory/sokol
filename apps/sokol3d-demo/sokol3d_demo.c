@@ -1016,9 +1016,10 @@ static void xapp_on_repaint(xwin_t* xwin, graph_t* g) {
     uint32_t vw = (uint32_t)g->w;
     uint32_t vh = (uint32_t)(g->h - a->toolbar_h - a->statusbar_h);
     if (vw != d->view_w || vh != d->view_h) {
-        d->view_w = vw;
-        d->view_h = vh;
-        sdesk_resize(d->ctx, vw, vh);
+        if (sdesk_resize(d->ctx, vw, vh)) {
+            d->view_w = vw;
+            d->view_h = vh;
+        }
     }
     a->w = g->w;
     a->h = g->h;

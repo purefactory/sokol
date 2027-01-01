@@ -865,8 +865,9 @@ static bool ewok_gles_present_blt(ewok_gles_state_t* st, uint32_t width, uint32_
         t->w != width || t->h != height ||
         t->off_x < 0 || t->off_y < 0 ||
         (uint32_t)t->off_x + width > t->canvas_w ||
-        (uint32_t)t->off_y + height > t->canvas_h)
+        (uint32_t)t->off_y + height > t->canvas_h) {
         return false;
+    }
 
     int bw = 0, bh = 0;
     uint32_t* bb = (uint32_t*)gles_engine_backbuffer();
@@ -874,18 +875,33 @@ static bool ewok_gles_present_blt(ewok_gles_state_t* st, uint32_t width, uint32_
     int bb_shm = gles_engine_backbuffer_shm();
     if (!bb || bw <= 0 || bh <= 0 ||
         (uint32_t)bw != width || (uint32_t)bh != height ||
-        gles_engine_bitdepth() != 32 || bb_shm <= 0)
+        gles_engine_bitdepth() != 32 || bb_shm <= 0) {
         return false;
+    }
 
     graph_t src, dst;
     graph_init(&src, bb, (int32_t)bw, (int32_t)bh);
     src.shm_id = bb_shm;
     graph_init(&dst, t->base, (int32_t)t->canvas_w, (int32_t)t->canvas_h);
     dst.shm_id = t->shm_id;
-    if (graph_g2d_avaliable(&src) != 0 || graph_g2d_avaliable(&dst) != 0)
-        return false;
-    return graph_blt_g2d(&src, 0, 0, (int32_t)width, (int32_t)height, &dst,
-                         t->off_x, t->off_y, (int32_t)width, (int32_t)height) == 0;
+    int br = G2D_ERR_NOT_SUPPORTED;
+    if (graph_g2d_avaliable(&src) == 0 && graph_g2d_avaliable(&dst) == 0) {
+        br = graph_blt_g2d(&src, 0, 0, (int32_t)width, (int32_t)height, &dst,
+                           t->off_x, t->off_y, (int32_t)width, (int32_t)height);
+        if (br == G2D_OK) return true;
+    }
+    /* Terminal results: submitted GPU work may still own the surfaces, so
+     * the CPU must not touch them (g2dclient already quiesced us). */
+    if (br == G2D_ERR_TIMEOUT || br == G2D_ERR_MMU_FAULT) return false;
+    /* FAILED / NOT_SUPPORTED are replayable on the CPU. The A2D blitter
+     * declines packed pitches not aligned to 64 bytes (width not a multiple
+     * of 16), which every drag-resize produces; both shm canvases are mapped
+     * here, so publish the frame with a plain row copy instead of failing
+     * the render (which would drop the whole context to software). */
+    for (uint32_t y = 0; y < height; ++y)
+        memcpy(t->base + ((size_t)t->off_y + y) * (size_t)t->canvas_w + (size_t)t->off_x,
+               bb + (size_t)y * (size_t)bw, (size_t)width * sizeof(uint32_t));
+    return true;
 }
 
 static void ewok_gles_set_present_target(void* state, const ssc_present_target_t* target) {

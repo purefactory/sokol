@@ -314,6 +314,21 @@ int sdesk_format_caps_json(const sdesk_ctx_t* ctx, char* buf, uint32_t buf_cap) 
         (m & SDESK_CAP_DRM_RENDER) ? "true" : "false");
 }
 
+/* Publish a rendered frame into the direct-present canvas rectangle.
+ * Used on the REUSE path (the server may have rebuilt and cleared the
+ * canvas) and whenever the active backend has no native present support
+ * (SW NEON), so a present-target caller never sees an empty window. */
+static void present_copy_rows(const ssc_present_target_t* t, const uint32_t* pixels,
+                              uint32_t width) {
+    if (!t->base || !pixels || t->off_x < 0 || t->off_y < 0 ||
+        (uint32_t)t->off_x + t->w > t->canvas_w ||
+        (uint32_t)t->off_y + t->h > t->canvas_h) return;
+    for (uint32_t y = 0; y < t->h; ++y)
+        memcpy(t->base + (size_t)(t->off_y + (int32_t)y) * (size_t)t->canvas_w +
+                   (size_t)t->off_x,
+               pixels + (size_t)y * width, (size_t)width * sizeof(uint32_t));
+}
+
 static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
                      uint32_t* dst, sdesk_frame_stats_t* out_stats, bool copy_reused) {
     if (!ctx || ctx->pending || !scene || !scene->nodes ||
@@ -329,11 +344,20 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
             (m->index_count && (!!m->indices == !!m->indices32))) return false;
     }
     const uint64_t start = sdesk_now_us();
-    const bool present = ctx->present.valid && ctx->ops->set_present_target &&
+    const bool present = ctx->present.valid &&
                          ctx->present.w == ctx->width && ctx->present.h == ctx->height;
+    /* Native present goes straight into the canvas via the backend; without
+     * it the frame is rendered to memory and published with a row copy. */
+    const bool gpu_present = present && ctx->ops->set_present_target;
     ctx->frame_use = sdesk_frame_begin(&ctx->cache, scene, ctx->width, ctx->height);
     if (ctx->frame_use == SDESK_FRAME_REUSE) {
-        if (copy_reused && !present) {
+        if (present) {
+            /* The window canvas may have been rebuilt (new shm, cleared to 0)
+             * since the last render — a resize drag triggers this on every
+             * event while the scene is still identical. Blit the cached frame
+             * into the present target so the canvas is never left empty. */
+            present_copy_rows(&ctx->present, ctx->cache.pixels, ctx->width);
+        } else if (copy_reused) {
             uint32_t* reuse_dst = dst ? dst : ctx->fb_pixels;
             memcpy(reuse_dst, ctx->cache.pixels, (size_t)ctx->width * ctx->height * sizeof(*reuse_dst));
         }
@@ -343,33 +367,28 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
     }
     *out_stats = (sdesk_frame_stats_t){0};
     uint32_t* render_dst = dst;
-    if (!render_dst && !ctx->ops->acquire && !present) render_dst = ctx->fb_pixels;
-    if (present) ctx->ops->set_present_target(ctx->backend_state, &ctx->present);
+    if (!render_dst && !ctx->ops->acquire && !gpu_present) render_dst = ctx->fb_pixels;
+    if (gpu_present) ctx->ops->set_present_target(ctx->backend_state, &ctx->present);
     bool ok = ctx->ops->render_scene(ctx->backend_state, scene, render_dst, ctx->width, ctx->height, out_stats);
     if (!ok) {
         /* A lost device, failed map or unsupported target must never publish a
          * partial frame. Stay on CPU until an explicit switch retries the GPU. */
-        if (present && ctx->ops->set_present_target) ctx->ops->set_present_target(ctx->backend_state, NULL);
+        if (gpu_present) ctx->ops->set_present_target(ctx->backend_state, NULL);
         sdesk_frame_invalidate(&ctx->cache);
         ctx->frame_use = SDESK_FRAME_RENDER;
         if (!ctx->ops->gpu_accelerated || !try_backend(ctx, &sdesk_backend_sw_neon)) return false;
         *out_stats = (sdesk_frame_stats_t){0};
-        if (present && !dst) {
-            /* Direct present declined: software-render and copy the frame
-             * into the requested canvas rectangle. */
-            uint32_t* fb = ctx->fb_pixels;
-            if (!ctx->ops->render_scene(ctx->backend_state, scene, fb,
-                                        ctx->width, ctx->height, out_stats)) return false;
-            const ssc_present_target_t* t = &ctx->present;
-            for (uint32_t y = 0; y < t->h; ++y)
-                memcpy(t->base + (size_t)(t->off_y + (int32_t)y) * (size_t)t->canvas_w +
-                           (size_t)t->off_x,
-                       fb + (size_t)y * ctx->width, (size_t)ctx->width * sizeof(*fb));
-            return true;
-        }
-        return ctx->ops->render_scene(ctx->backend_state, scene, dst ? dst : ctx->fb_pixels,
-                                      ctx->width, ctx->height, out_stats);
+        render_dst = dst ? dst : ctx->fb_pixels;
+        if (!ctx->ops->render_scene(ctx->backend_state, scene, render_dst,
+                                    ctx->width, ctx->height, out_stats)) return false;
+        /* The software fallback has no native present: publish the frame
+         * into the requested canvas rectangle ourselves. */
+        if (present && !ctx->ops->set_present_target)
+            present_copy_rows(&ctx->present, render_dst, ctx->width);
+        return true;
     }
+    if (present && !gpu_present && render_dst)
+        present_copy_rows(&ctx->present, render_dst, ctx->width);
     /* Without a destination the pixels arrive in ssc_acquire. */
     if (render_dst && ctx->frame_use == SDESK_FRAME_RETAIN)
         sdesk_frame_store(&ctx->cache, render_dst, ctx->width, out_stats);
@@ -387,7 +406,7 @@ bool sdesk_internal_render_scene(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
     sdesk_frame_stats_t stats;
     if (!ctx) return false;
     uint32_t* dst = out_argb;
-    bool present = ctx->present.valid && ctx->ops->set_present_target &&
+    bool present = ctx->present.valid &&
                    ctx->present.w == ctx->width && ctx->present.h == ctx->height;
     /* Legacy contract: a NULL out_argb renders into the internal framebuffer
      * unless a direct-present target can take the frame instead. */
