@@ -1,0 +1,19 @@
+[package]
+name = "sdesk-gpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep GPU driver dependencies out of the embedded NSH/libc build.
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "vulkan-portability", "angle"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+debug = false

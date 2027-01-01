@@ -1,0 +1,632 @@
+use crate::cull::{Culler, Frustum};
+use crate::{
+    CAST, Draw, Globals, INDEX32, Instance, SHADOW_ONLY, WIRE, block_on,
+    pipeline::*,
+    resources::{Materials, indices},
+};
+use std::{
+    collections::HashMap,
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use wgpu::{util::DeviceExt, *};
+
+fn texture(
+    device: &Device,
+    w: u32,
+    h: u32,
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: usage | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+struct Targets {
+    view: Option<BufferView>,
+    pending: Option<SubmissionIndex>,
+    size: (u32, u32, u32),
+    output: Texture,
+    color: TextureView,
+    depth: TextureView,
+    resolve: Option<(TextureView, BindGroup)>,
+    staging: Buffer,
+    mapped: Arc<AtomicBool>,
+    pitch: u32,
+}
+
+impl Targets {
+    fn new(device: &Device, layouts: &Layouts, size: (u32, u32, u32)) -> Option<Self> {
+        let (w, h, aa) = size;
+        let scale = if aa == 2 { 2 } else { 1 };
+        let limits = device.limits();
+        if w.max(h) > limits.max_texture_dimension_2d / scale {
+            return None;
+        }
+        let pitch = (w * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes = u64::from(pitch) * u64::from(h);
+        if bytes > limits.max_buffer_size {
+            return None;
+        }
+        let output = texture(device, w, h, COLOR, TextureUsages::COPY_SRC);
+        let view = output.create_view(&Default::default());
+        let depth = texture(device, w * scale, h * scale, DEPTH, TextureUsages::empty())
+            .create_view(&Default::default());
+        let (color, resolve) = if aa == 0 {
+            (view, None)
+        } else {
+            let color = texture(
+                device,
+                w * scale,
+                h * scale,
+                COLOR,
+                TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&Default::default());
+            let group = device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &layouts.resolve,
+                entries: &[BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&color),
+                }],
+            });
+            (color, Some((view, group)))
+        };
+        let staging = device.create_buffer(&BufferDescriptor {
+            label: Some("ARGB readback"),
+            size: bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Some(Self {
+            view: None,
+            pending: None,
+            size,
+            output,
+            color,
+            depth,
+            resolve,
+            staging,
+            mapped: Arc::new(AtomicBool::new(false)),
+            pitch,
+        })
+    }
+
+    fn submit(&mut self, queue: &Queue, mut encoder: CommandEncoder) {
+        encoder.copy_texture_to_buffer(
+            self.output.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &self.staging,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.pitch),
+                    rows_per_image: None,
+                },
+            },
+            self.output.size(),
+        );
+        self.pending = Some(queue.submit([encoder.finish()]));
+        let slice = self.staging.slice(..);
+        let mapped = self.mapped.clone();
+        slice.map_async(MapMode::Read, move |status| {
+            mapped.store(status.is_ok(), Ordering::Release);
+        });
+    }
+
+    fn acquire(&mut self, device: &Device) -> Option<(*const u8, u32)> {
+        let submission = self.pending.take()?;
+        device
+            .poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(3)),
+            })
+            .ok()?;
+        if !self.mapped.swap(false, Ordering::Acquire) {
+            return None;
+        }
+        self.view = Some(self.staging.slice(..).get_mapped_range().ok()?);
+        Some((self.view.as_ref()?.as_ptr(), self.pitch))
+    }
+}
+
+struct Mesh {
+    vertices: Buffer,
+    indices: Buffer,
+    lines: Option<Buffer>,
+    signature: (u32, u32, u32, bool),
+    idle_frames: u8,
+}
+
+// Keep recently culled geometry through camera jitter, with a hard limit
+// on the extra memory. Active geometry never competes for this budget.
+const IDLE_BYTES: u64 = 16 * 1024 * 1024;
+const IDLE_FRAMES: u8 = 30;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Caster {
+    key: usize,
+    signature: (u32, u32, u32, bool),
+    model: [f32; 16],
+}
+
+impl From<&Draw> for Caster {
+    fn from(draw: &Draw) -> Self {
+        Self {
+            key: draw.key,
+            signature: (
+                draw.generation,
+                draw.vertex_count,
+                draw.index_count,
+                draw.flags & INDEX32 != 0,
+            ),
+            model: draw.instance.model,
+        }
+    }
+}
+
+fn upload(device: &Device, usage: BufferUsages, contents: &[u8]) -> Buffer {
+    device.create_buffer_init(&util::BufferInitDescriptor {
+        label: None,
+        usage,
+        contents,
+    })
+}
+
+struct Batch {
+    mesh: usize,
+    material: usize,
+    flags: u32,
+    start: u32,
+    end: u32,
+}
+
+pub struct Renderer {
+    pub compute: bool,
+    culler: Option<Culler>,
+    device: Device,
+    queue: Queue,
+    failed: Arc<AtomicBool>,
+    layouts: Layouts,
+    pipelines: HashMap<u32, RenderPipeline>,
+    globals: Buffer,
+    uniform_group: BindGroup,
+    shadow: TextureView,
+    shadow_group: BindGroup,
+    targets: Option<Targets>,
+    meshes: HashMap<usize, Mesh>,
+    materials: Materials,
+    instances: Vec<Instance>,
+    instance_buffer: Buffer,
+    batches: Vec<Batch>,
+    shadow_matrix: [f32; 16],
+    casters: Vec<Caster>,
+}
+
+impl Renderer {
+    pub fn new(adapter: Adapter, width: u32, height: u32) -> Option<Self> {
+        let compute = Culler::supported(&adapter);
+        let limits = if compute {
+            Limits::downlevel_defaults()
+        } else {
+            Limits::downlevel_webgl2_defaults()
+        }
+        .using_resolution(adapter.limits());
+        if width.max(height) > limits.max_texture_dimension_2d {
+            return None;
+        }
+        let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .ok()?;
+        let failed = Arc::new(AtomicBool::new(false));
+        let error = failed.clone();
+        device.on_uncaptured_error(Arc::new(move |e| {
+            if !error.swap(true, Ordering::Relaxed) {
+                eprintln!("sdesk GPU: {e}");
+            }
+        }));
+        let lost = failed.clone();
+        device.set_device_lost_callback(move |_, _| lost.store(true, Ordering::Relaxed));
+        let layouts = Layouts::new(&device);
+        let globals = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: size_of::<Globals>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &layouts.globals,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let shadow = texture(&device, 1024, 1024, DEPTH, TextureUsages::TEXTURE_BINDING)
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            compare: Some(CompareFunction::LessEqual),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let shadow_group = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &layouts.shadows,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&shadow),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let materials = Materials::new(&device, &queue, &layouts.material);
+        let mut usage = BufferUsages::VERTEX | BufferUsages::COPY_DST;
+        if compute {
+            usage |= BufferUsages::STORAGE;
+        }
+        let instance_buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: (2048 * size_of::<Instance>()) as u64,
+            usage,
+            mapped_at_creation: false,
+        });
+        let mut pipelines = HashMap::new();
+        for key in [BACKGROUND, 0] {
+            pipelines.insert(key, layouts.pipeline(&device, key));
+        }
+        if failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Self {
+            compute,
+            culler: None,
+            device,
+            queue,
+            failed,
+            layouts,
+            pipelines,
+            globals,
+            uniform_group,
+            shadow,
+            shadow_group,
+            targets: None,
+            meshes: HashMap::new(),
+            materials,
+            instances: Vec::new(),
+            instance_buffer,
+            batches: Vec::new(),
+            shadow_matrix: [0.0; 16],
+            casters: Vec::new(),
+        })
+    }
+
+    fn prepare(&mut self, draws: &[Draw]) -> Option<u32> {
+        self.materials
+            .prepare(&self.device, &self.queue, &self.layouts.material, draws)?;
+        let bytes = (draws.len() * size_of::<Instance>()) as u64;
+        if bytes > self.instance_buffer.size() {
+            self.culler = None;
+            self.instance_buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("scene instances"),
+                size: bytes.next_power_of_two(),
+                usage: self.instance_buffer.usage(),
+                mapped_at_creation: false,
+            });
+            self.instances.clear();
+        }
+        let mut first = draws.len();
+        let mut end = 0;
+        self.batches.clear();
+        let mut reused = 0;
+        for (i, d) in draws.iter().enumerate() {
+            let signature = (
+                d.generation,
+                d.vertex_count,
+                d.index_count,
+                d.flags & INDEX32 != 0,
+            );
+            let hit = self
+                .meshes
+                .get(&d.key)
+                .is_some_and(|m| m.signature == signature);
+            if !hit {
+                // The C producer owns both arrays until this synchronous submission returns.
+                let vertices =
+                    unsafe { slice::from_raw_parts(d.vertices, d.vertex_count as usize * 11) };
+                let index_buffer = indices(&self.device, d, false)?;
+                self.meshes.insert(
+                    d.key,
+                    Mesh {
+                        vertices: upload(
+                            &self.device,
+                            BufferUsages::VERTEX,
+                            bytemuck::cast_slice(vertices),
+                        ),
+                        indices: index_buffer,
+                        signature,
+                        lines: None,
+                        idle_frames: 0,
+                    },
+                );
+            } else {
+                reused += d.index_count / 3;
+            }
+            let mesh = self.meshes.get_mut(&d.key)?;
+            mesh.idle_frames = 0;
+            if d.flags & WIRE != 0 && mesh.lines.is_none() {
+                mesh.lines = Some(indices(&self.device, d, true)?);
+            }
+            self.batch(i, d);
+            if i == self.instances.len() {
+                self.instances.push(d.instance);
+            } else if bytemuck::bytes_of(&self.instances[i]) != bytemuck::bytes_of(&d.instance) {
+                self.instances[i] = d.instance;
+            } else {
+                // The corresponding GPU range is already current.
+                continue;
+            }
+            first = first.min(i);
+            end = i + 1;
+        }
+        let mut budget = IDLE_BYTES;
+        self.meshes.retain(|_, m| {
+            m.idle_frames += 1;
+            if m.idle_frames == 1 {
+                return true;
+            }
+            let size =
+                m.vertices.size() + m.indices.size() + m.lines.as_ref().map_or(0, Buffer::size);
+            if m.idle_frames > IDLE_FRAMES + 1 || size > budget {
+                return false;
+            }
+            budget -= size;
+            true
+        });
+        if first < end {
+            self.queue.write_buffer(
+                &self.instance_buffer,
+                (first * size_of::<Instance>()) as u64,
+                bytemuck::cast_slice(&self.instances[first..end]),
+            );
+        }
+        Some(reused)
+    }
+
+    fn batch(&mut self, i: usize, d: &Draw) {
+        let material = d.texture as usize;
+        if let Some(b) = self
+            .batches
+            .last_mut()
+            .filter(|b| b.mesh == d.key && b.material == material && b.flags == d.flags)
+        {
+            b.end += 1;
+            return;
+        }
+        let key = d.flags & !(CAST | SHADOW_ONLY | INDEX32);
+        self.pipelines
+            .entry(key)
+            .or_insert_with(|| self.layouts.pipeline(&self.device, key));
+        self.batches.push(Batch {
+            mesh: d.key,
+            material,
+            flags: d.flags,
+            start: i as u32,
+            end: i as u32 + 1,
+        });
+    }
+
+    // The depth texture is independent of camera, color, time and AA.
+    // Compare exact inputs instead of trusting a hash or stale mesh pointers.
+    fn shadow_changed(&mut self, g: &Globals, draws: &[Draw]) -> bool {
+        if g.sky[3] == 0.0 {
+            self.casters.clear();
+            return false;
+        }
+        let current = draws
+            .iter()
+            .filter(|d| d.flags & CAST != 0)
+            .map(Caster::from);
+        if self.shadow_matrix == g.shadow && self.casters.iter().copied().eq(current.clone()) {
+            return false;
+        }
+        self.shadow_matrix = g.shadow;
+        self.casters.clear();
+        self.casters.extend(current);
+        true
+    }
+
+    fn draw(&self, pass: &mut RenderPass, shadow: bool, indirect: Option<&Culler>) -> u32 {
+        let mut calls = 0;
+        let mut last_key = None;
+        let mut last_material = None;
+        for b in &self.batches {
+            if (shadow && b.flags & CAST == 0) || (!shadow && b.flags & SHADOW_ONLY != 0) {
+                continue;
+            }
+            let key = if shadow {
+                SHADOW
+            } else {
+                b.flags & !(CAST | SHADOW_ONLY | INDEX32)
+            };
+            if last_key != Some(key) {
+                pass.set_pipeline(&self.pipelines[&key]);
+                last_key = Some(key);
+            }
+            if !shadow && last_material != Some(b.material) {
+                pass.set_bind_group(2, self.materials.group(b.material), &[]);
+                last_material = Some(b.material);
+            }
+            let mesh = &self.meshes[&b.mesh];
+            let (ib, count) = if key & WIRE != 0 {
+                (mesh.lines.as_ref().unwrap(), mesh.signature.2 * 2)
+            } else {
+                (&mesh.indices, mesh.signature.2)
+            };
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            // GLES3 has no baseInstance. Offset the buffer instead.
+            let instances = indirect.map_or(&self.instance_buffer, |c| &c.visible);
+            pass.set_vertex_buffer(
+                1,
+                instances.slice(b.start as u64 * size_of::<Instance>() as u64..),
+            );
+            pass.set_index_buffer(
+                ib.slice(..),
+                if mesh.signature.3 {
+                    IndexFormat::Uint32
+                } else {
+                    IndexFormat::Uint16
+                },
+            );
+            if let Some(c) = indirect {
+                pass.draw_indexed_indirect(&c.args, 0);
+            } else {
+                pass.draw_indexed(0..count, 0, 0..b.end - b.start);
+            }
+            calls += 1;
+        }
+        calls
+    }
+
+    pub fn render(
+        &mut self,
+        g: &Globals,
+        draws: &[Draw],
+        bounds: Option<&[f32; 8]>,
+    ) -> Option<(u32, u32)> {
+        if self.failed.load(Ordering::Relaxed) || draws.len() > u16::MAX as usize {
+            return None;
+        }
+        let size = (
+            g.viewport[0] as u32,
+            g.viewport[1] as u32,
+            g.viewport[2] as u32,
+        );
+        if self.targets.as_ref().is_none_or(|t| t.size != size) {
+            self.targets = Some(Targets::new(&self.device, &self.layouts, size)?);
+        }
+        let reused = self.prepare(draws)?;
+        let update_shadow = self.shadow_changed(g, draws);
+        self.queue
+            .write_buffer(&self.globals, 0, bytemuck::bytes_of(g));
+        let t = self.targets.as_ref()?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(bounds) = bounds {
+            if !self.compute || self.batches.len() != 1 || update_shadow {
+                return None;
+            }
+            let c = self
+                .culler
+                .get_or_insert_with(|| Culler::new(&self.device, &self.instance_buffer));
+            c.encode(
+                &self.queue,
+                &mut encoder,
+                Frustum {
+                    vp: g.vp,
+                    bounds: *bounds,
+                    counts: [draws.len() as u32, draws[0].index_count, 0, 0],
+                },
+            );
+        }
+        let mut calls = 0;
+        if update_shadow {
+            self.pipelines
+                .entry(SHADOW)
+                .or_insert_with(|| self.layouts.pipeline(&self.device, SHADOW));
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                depth_stencil_attachment: Some(depth(&self.shadow, StoreOp::Store)),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            calls += self.draw(&mut pass, true, None);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(color(&t.color))],
+                depth_stencil_attachment: Some(depth(&t.depth, StoreOp::Discard)),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines[&BACKGROUND]);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.draw(0..3, 0..1);
+            pass.set_bind_group(1, &self.shadow_group, &[]);
+            calls += self.draw(&mut pass, false, bounds.and(self.culler.as_ref()));
+        }
+        if let Some((view, group)) = &t.resolve {
+            let pipeline = self
+                .pipelines
+                .entry(RESOLVE)
+                .or_insert_with(|| self.layouts.pipeline(&self.device, RESOLVE));
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(color(view))],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.targets.as_mut()?.submit(&self.queue, encoder);
+        (!self.failed.load(Ordering::Relaxed)).then_some((calls, reused))
+    }
+
+    pub fn acquire(&mut self) -> Option<(*const u8, u32)> {
+        let result = self.targets.as_mut()?.acquire(&self.device)?;
+        (!self.failed.load(Ordering::Relaxed)).then_some(result)
+    }
+
+    pub fn release(&mut self) {
+        if let Some(t) = &mut self.targets
+            && t.view.take().is_some()
+        {
+            t.staging.unmap();
+        }
+    }
+}
+
+fn depth(view: &TextureView, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
+    RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(Operations {
+            load: LoadOp::Clear(1.0),
+            store,
+        }),
+        stencil_ops: None,
+    }
+}
+fn color(view: &TextureView) -> RenderPassColorAttachment<'_> {
+    RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: Operations {
+            load: LoadOp::Clear(Color::BLACK),
+            store: StoreOp::Store,
+        },
+    }
+}

@@ -1,0 +1,10 @@
+/build/
+target/
+/libs/*/aarch64/
+/libs/*/arm/
+/libs/*/riscv/
+/libs/*/x86/
+/bin/*/aarch64/
+/bin/*/arm/
+/bin/*/riscv/
+/bin/*/x86/
