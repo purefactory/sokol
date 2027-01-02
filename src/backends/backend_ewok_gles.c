@@ -477,6 +477,76 @@ static sm_vec3_t shade_vertex(const ssc_scene_t* scene, const ssc_material_t* ma
                      clamp01(base.z * gain + mat->emissive.z));
     }
 
+    if (mat->shade == SSC_SHADE_SKY) {
+        sm_vec3_t dir = sm_v3_norm(sm_v3_sub(wp, scene->camera.position));
+        float y = dir.y > 0.0f ? dir.y : 0.0f;
+        float tr = (float)((scene->bg_top_argb >> 16) & 255u) / 255.0f;
+        float tg = (float)((scene->bg_top_argb >> 8)  & 255u) / 255.0f;
+        float tb = (float)( scene->bg_top_argb        & 255u) / 255.0f;
+        float br0 = (float)((scene->bg_bottom_argb >> 16) & 255u) / 255.0f;
+        float bg0 = (float)((scene->bg_bottom_argb >> 8)  & 255u) / 255.0f;
+        float bb0 = (float)( scene->bg_bottom_argb        & 255u) / 255.0f;
+        float g = fast_pow01(clamp01(y), 0.50f);
+        float sr = br0 + (tr - br0) * g;
+        float sg = bg0 + (tg - bg0) * g;
+        float sb = bb0 + (tb - bb0) * g;
+        if (nlights > 0) {
+            float sd = clamp01(sm_v3_dot(dir, lights[0].dir));
+            float mie = fast_pow01(sd, 6.0f) * 0.40f + fast_pow01(sd, 48.0f) * 0.55f;
+            sr += lights[0].color.x * lights[0].intensity * mie;
+            sg += lights[0].color.y * lights[0].intensity * mie;
+            sb += lights[0].color.z * lights[0].intensity * mie;
+        }
+        return sm_v3(clamp01(sr / (1.0f + 0.25f * sr)),
+                     clamp01(sg / (1.0f + 0.25f * sg)),
+                     clamp01(sb / (1.0f + 0.25f * sb)));
+    }
+
+    if (mat->shade == SSC_SHADE_OCEAN) {
+        float depth = v->r > 0.05f ? v->r : 0.05f;
+        float shore = clamp01(v->g);
+        float crest = clamp01(v->u);
+        float foam_gain = mat->emissive.z > 0.0f ? mat->emissive.z : 0.9f;
+        sm_vec3_t sun_dir = nlights > 0 ? lights[0].dir : sm_v3(0.5f, 0.35f, -0.78f);
+        sm_vec3_t sun_col = nlights > 0 ? sm_v3_mul(lights[0].color, lights[0].intensity) : sm_v3(1.2f, 0.9f, 0.6f);
+        float fresnel = 0.02f + 0.98f * fast_pow01(1.0f - clamp01(ndv), 5.0f);
+        sm_vec3_t refl = sm_v3_sub(sm_v3_mul(wn, 2.0f * sm_v3_dot(wn, V)), V);
+        float ry = refl.y > 0.02f ? refl.y : 0.02f;
+        float tr = (float)((scene->bg_top_argb >> 16) & 255u) / 255.0f;
+        float tg = (float)((scene->bg_top_argb >> 8)  & 255u) / 255.0f;
+        float tb = (float)( scene->bg_top_argb        & 255u) / 255.0f;
+        float br0 = (float)((scene->bg_bottom_argb >> 16) & 255u) / 255.0f;
+        float bg0 = (float)((scene->bg_bottom_argb >> 8)  & 255u) / 255.0f;
+        float bb0 = (float)( scene->bg_bottom_argb        & 255u) / 255.0f;
+        float rg = fast_pow01(clamp01(ry), 0.50f);
+        float sd = clamp01(sm_v3_dot(refl, sun_dir));
+        float mie = fast_pow01(sd, 6.0f) * 0.40f + fast_pow01(sd, 48.0f) * 0.55f;
+        float sky_r = br0 + (tr - br0) * rg + sun_col.x * mie;
+        float sky_g = bg0 + (tg - bg0) * rg + sun_col.y * mie;
+        float sky_b = bb0 + (tb - bb0) * rg + sun_col.z * mie;
+        float shallow = expf(-depth * 0.30f);
+        float w_ndl = clamp01(sm_v3_dot(wn, sun_dir) * 0.6f + 0.4f);
+        float wb_r = (mat->albedo.x * (1.0f - shallow) + 0.05f * shallow) * (scene->ambient_sky.x * 0.85f + sun_col.x * w_ndl * 0.42f);
+        float wb_g = (mat->albedo.y * (1.0f - shallow) + 0.36f * shallow) * (scene->ambient_sky.y * 0.85f + sun_col.y * w_ndl * 0.42f);
+        float wb_b = (mat->albedo.z * (1.0f - shallow) + 0.40f * shallow) * (scene->ambient_sky.z * 0.85f + sun_col.z * w_ndl * 0.42f);
+        sm_vec3_t H = sm_v3_norm(sm_v3_add(sun_dir, V));
+        float ndh = clamp01(sm_v3_dot(wn, H));
+        float spec = fast_pow01(ndh, 140.0f) * 2.0f + fast_pow01(ndh, 24.0f) * 0.25f;
+        float cr = wb_r * (1.0f - fresnel) + sky_r * fresnel + sun_col.x * spec;
+        float cg = wb_g * (1.0f - fresnel) + sky_g * fresnel + sun_col.y * spec;
+        float cb = wb_b * (1.0f - fresnel) + sky_b * fresnel + sun_col.z * spec;
+        float foam = clamp01((crest * 0.75f + shore * 0.85f) * foam_gain);
+        if (foam > 0.02f) {
+            float fl = 0.55f + 0.45f * w_ndl;
+            cr = cr * (1.0f - foam) + 0.95f * fl * foam;
+            cg = cg * (1.0f - foam) + 0.97f * fl * foam;
+            cb = cb * (1.0f - foam) + 1.00f * fl * foam;
+        }
+        return sm_v3(clamp01(cr / (1.0f + 0.28f * cr)),
+                     clamp01(cg / (1.0f + 0.28f * cg)),
+                     clamp01(cb / (1.0f + 0.28f * cb)));
+    }
+
     /* Hemisphere ambient (sky / ground). */
     float hemi = wn.y * 0.5f + 0.5f;
     sm_vec3_t amb = {

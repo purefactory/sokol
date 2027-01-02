@@ -38,16 +38,43 @@ fn texture(
     })
 }
 
-struct Targets {
+const READBACK_SLOTS: usize = 2;
+
+struct ReadbackSlot {
+    /* view must be declared before staging so it is dropped before the buffer. */
     view: Option<BufferView>,
     pending: Option<SubmissionIndex>,
+    staging: Buffer,
+    mapped: Arc<AtomicBool>,
+}
+
+impl ReadbackSlot {
+    fn new(device: &Device, bytes: u64) -> Self {
+        let staging = device.create_buffer(&BufferDescriptor {
+            label: Some("ARGB readback"),
+            size: bytes,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            view: None,
+            pending: None,
+            staging,
+            mapped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct Targets {
+    slots: [ReadbackSlot; READBACK_SLOTS],
+    head: usize,
+    tail: usize,
+    in_flight: usize,
     size: (u32, u32, u32),
     output: Texture,
     color: TextureView,
     depth: TextureView,
     resolve: Option<(TextureView, BindGroup)>,
-    staging: Buffer,
-    mapped: Arc<AtomicBool>,
     pitch: u32,
 }
 
@@ -89,31 +116,36 @@ impl Targets {
             });
             (color, Some((view, group)))
         };
-        let staging = device.create_buffer(&BufferDescriptor {
-            label: Some("ARGB readback"),
-            size: bytes,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let slots = [
+            ReadbackSlot::new(device, bytes),
+            ReadbackSlot::new(device, bytes),
+        ];
         Some(Self {
-            view: None,
-            pending: None,
+            slots,
+            head: 0,
+            tail: 0,
+            in_flight: 0,
             size,
             output,
             color,
             depth,
             resolve,
-            staging,
-            mapped: Arc::new(AtomicBool::new(false)),
             pitch,
         })
     }
 
+    fn can_submit(&self) -> bool {
+        self.in_flight < READBACK_SLOTS
+            && self.slots[self.tail].view.is_none()
+            && self.slots[self.tail].pending.is_none()
+    }
+
     fn submit(&mut self, queue: &Queue, mut encoder: CommandEncoder) {
+        let slot = &mut self.slots[self.tail];
         encoder.copy_texture_to_buffer(
             self.output.as_image_copy(),
             TexelCopyBufferInfo {
-                buffer: &self.staging,
+                buffer: &slot.staging,
                 layout: TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.pitch),
@@ -122,27 +154,57 @@ impl Targets {
             },
             self.output.size(),
         );
-        self.pending = Some(queue.submit([encoder.finish()]));
-        let slice = self.staging.slice(..);
-        let mapped = self.mapped.clone();
+        slot.pending = Some(queue.submit([encoder.finish()]));
+        let slice = slot.staging.slice(..);
+        let mapped = slot.mapped.clone();
         slice.map_async(MapMode::Read, move |status| {
             mapped.store(status.is_ok(), Ordering::Release);
         });
+        self.tail = (self.tail + 1) % READBACK_SLOTS;
+        self.in_flight += 1;
     }
 
     fn acquire(&mut self, device: &Device) -> Option<(*const u8, u32)> {
-        let submission = self.pending.take()?;
-        device
+        if self.in_flight == 0 {
+            return None;
+        }
+        let slot = &mut self.slots[self.head];
+        let submission = slot.pending.take()?;
+        let poll_ok = device
             .poll(PollType::Wait {
                 submission_index: Some(submission),
                 timeout: Some(Duration::from_secs(3)),
             })
-            .ok()?;
-        if !self.mapped.swap(false, Ordering::Acquire) {
+            .is_ok();
+        let mapped_ok = slot.mapped.swap(false, Ordering::Acquire);
+        if !poll_ok || !mapped_ok {
+            self.head = (self.head + 1) % READBACK_SLOTS;
+            self.in_flight -= 1;
             return None;
         }
-        self.view = Some(self.staging.slice(..).get_mapped_range().ok()?);
-        Some((self.view.as_ref()?.as_ptr(), self.pitch))
+        let view = match slot.staging.slice(..).get_mapped_range() {
+            Ok(v) => v,
+            Err(_) => {
+                slot.staging.unmap();
+                self.head = (self.head + 1) % READBACK_SLOTS;
+                self.in_flight -= 1;
+                return None;
+            }
+        };
+        slot.view = Some(view);
+        Some((slot.view.as_ref()?.as_ptr(), self.pitch))
+    }
+
+    fn release(&mut self) {
+        if self.in_flight == 0 {
+            return;
+        }
+        let slot = &mut self.slots[self.head];
+        if slot.view.take().is_some() {
+            slot.staging.unmap();
+            self.head = (self.head + 1) % READBACK_SLOTS;
+            self.in_flight -= 1;
+        }
     }
 }
 
@@ -524,8 +586,17 @@ impl Renderer {
             g.viewport[1] as u32,
             g.viewport[2] as u32,
         );
+        if let Some(t) = &self.targets
+            && t.size != size
+            && t.in_flight > 0
+        {
+            return None;
+        }
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(Targets::new(&self.device, &self.layouts, size)?);
+        }
+        if !self.targets.as_ref()?.can_submit() {
+            return None;
         }
         let reused = self.prepare(draws)?;
         let update_shadow = self.shadow_changed(g, draws);
@@ -601,10 +672,8 @@ impl Renderer {
     }
 
     pub fn release(&mut self) {
-        if let Some(t) = &mut self.targets
-            && t.view.take().is_some()
-        {
-            t.staging.unmap();
+        if let Some(t) = &mut self.targets {
+            t.release();
         }
     }
 }

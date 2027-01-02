@@ -37,6 +37,8 @@ typedef enum ssc_shade_mode {
     SSC_SHADE_BEACON    = 12,
     SSC_SHADE_CATCHER   = 13,
     SSC_SHADE_POOL      = 14,
+    SSC_SHADE_OCEAN     = 15, /* Physical GPU Gerstner waves + GGX/Fresnel/SSS/caustics/foam + PCF shadows */
+    SSC_SHADE_SKY       = 16, /* Physical Rayleigh/Mie atmospheric sky dome + sun disk + clouds */
 } ssc_shade_mode_t;
 
 typedef struct ssc_vertex {
@@ -232,6 +234,10 @@ typedef struct ssc_frame_view {
 bool ssc_submit(sdesk_ctx_t* ctx, const ssc_scene_t* scene);
 bool ssc_acquire(sdesk_ctx_t* ctx, ssc_frame_view_t* view, sdesk_frame_stats_t* stats);
 void ssc_release(sdesk_ctx_t* ctx);
+/* Opt-in pipelined submit/acquire queue depth (1 = default, 2 = overlap GPU
+ * work of frame N+1 with readback/present of frame N). Must be called with no
+ * frames pending. Returns the active depth supported by the current backend. */
+uint32_t ssc_set_pipeline_depth(sdesk_ctx_t* ctx, uint32_t depth);
 
 #ifdef __cplusplus
 }

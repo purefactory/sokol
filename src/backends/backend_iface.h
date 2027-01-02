@@ -20,6 +20,7 @@ typedef struct sdesk_backend_ops {
     const char*          display_name;
     bool                 gpu_accelerated;
     uint32_t             required_cap;
+    uint32_t             max_in_flight; /* 0 or 1 = single pending frame; >1 = pipelined submit/acquire */
     const char* (*driver)(void* state);
 
     /* Probe whether this backend can run on the current machine/OS. */

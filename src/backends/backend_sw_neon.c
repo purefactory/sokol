@@ -731,7 +731,8 @@ static void sw_shade_vertex(const ssc_scene_t* scene, const sw_norm_light_t* lig
     float bg = mat->use_vertex_color ? (v->g * mat->albedo.y) : mat->albedo.y;
     float bb = mat->use_vertex_color ? (v->b * mat->albedo.z) : mat->albedo.z;
 
-    if (mat->shade == SSC_SHADE_UNLIT || mat->shade >= SSC_SHADE_GLOW) {
+    if (mat->shade == SSC_SHADE_UNLIT ||
+        (mat->shade >= SSC_SHADE_GLOW && mat->shade != SSC_SHADE_OCEAN && mat->shade != SSC_SHADE_SKY)) {
         *out_r = clamp01(br + mat->emissive.x);
         *out_g = clamp01(bg + mat->emissive.y);
         *out_b = clamp01(bb + mat->emissive.z);
@@ -775,6 +776,19 @@ static void sw_shade_vertex(const ssc_scene_t* scene, const sw_norm_light_t* lig
         return;
     }
 
+    /* The ocean and sky use the perspective-correct RGB lanes as varyings.
+     * Interpolating already-lit colors smears the entire solar reflection. */
+    if (mat->shade == SSC_SHADE_OCEAN) {
+        *out_r = world_nrm.x;
+        *out_g = world_nrm.z;
+        *out_b = v->r;
+        return;
+    }
+    if (mat->shade == SSC_SHADE_SKY) {
+        sm_vec3_t dir = sm_v3_sub(world_pos, cam_pos);
+        *out_r = dir.x; *out_g = dir.y; *out_b = dir.z;
+        return;
+    }
     sm_vec3_t view_dir = sm_v3_norm(sm_v3_sub(cam_pos, world_pos));
     float ndv = sm_v3_dot(world_nrm, view_dir);
     if (ndv < 0.0f) ndv = -ndv;
@@ -859,6 +873,101 @@ static inline float flow_noise(float x, float y) {
     float u = smooth_unit(x - (float)i), v = smooth_unit(y - (float)j);
     return (1.0f - v) * ((1.0f - u) * noise_hash(i, j) + u * noise_hash(i + 1, j)) +
            v * ((1.0f - u) * noise_hash(i, j + 1) + u * noise_hash(i + 1, j + 1));
+}
+
+/* Linear-light approximation of the WGSL sky and ocean for targets without
+ * a 3D device. All noise is anchored to the water or the sky, never pixels. */
+static inline sm_vec3_t sw_mix3(sm_vec3_t a, sm_vec3_t b, float k) {
+    return sm_v3_add(a, sm_v3_mul(sm_v3_sub(b, a), k));
+}
+
+static inline sm_vec3_t sw_sky_rgb(uint32_t argb) {
+    float r = ((argb >> 16) & 255u) / 255.f, g = ((argb >> 8) & 255u) / 255.f, b = (argb & 255u) / 255.f;
+    return sm_v3(r*r, g*g, b*b);
+}
+
+static inline float sw_film(float c) {
+    return clamp01(c * (2.51f*c + 0.03f) / (c * (2.43f*c + 0.59f) + 0.14f));
+}
+
+static inline sm_vec3_t sw_marine_sky(sm_vec3_t ray, sm_vec3_t sun, sm_vec3_t light,
+                                      sm_vec3_t top, sm_vec3_t horizon, float t, bool clouds) {
+    float y = clamp01(ray.y);
+    sm_vec3_t sky = sw_mix3(horizon, top, 1.f - 1.f / (1.f + y * 10.f));
+    float d = 1.f - clamp01(sm_v3_dot(ray, sun));
+    float halo = 0.13f / (1.f + 28.f*d) + 0.42f / (1.f + 480.f*d);
+    if (clouds) {
+        halo += 6.f * smooth_unit((0.00011f - d) * 18000.f);
+        if (y > 0.015f) {
+            float u = ray.x * 1.25f / (y + 0.085f) - t * 0.014f;
+            float v = ray.z * 2.1f / (y + 0.085f) - t * 0.005f;
+            float mass = 0.52f * flow_noise(u, v) + 0.31f * flow_noise(2.1f*u + v, 2.f*v - u)
+                       + 0.17f * flow_noise(7.f*u, 7.f*v);
+            float cover = smooth_unit((mass - 0.51f) * 5.f) * smooth_unit((y - 0.015f) * 10.f);
+            sm_vec3_t cloud = sw_mix3(top, light, clamp01((0.81f - mass) * (0.8f + sun.y)));
+            sky = sw_mix3(sky, cloud, 0.82f * cover);
+        }
+    }
+    return sm_v3_add(sky, sm_v3_mul(light, halo));
+}
+
+static sm_vec3_t sw_marine_pixel(const ssc_scene_t* scene, const sw_norm_light_t* lights,
+                                 const ssc_material_t* mat, v4f attr, v4f local, float visibility) {
+    sm_vec3_t sun = lights[0].enabled ? lights[0].dir : sm_v3(0.5f, 0.35f, -0.78f);
+    sm_vec3_t light = lights[0].enabled ? lights[0].col_int : sm_v3(1.2f, 0.9f, 0.6f);
+    sm_vec3_t top = sw_sky_rgb(scene->bg_top_argb), horizon = sw_sky_rgb(scene->bg_bottom_argb);
+    float t = scene->time_sec;
+    if (mat->shade == SSC_SHADE_SKY) {
+        sm_vec3_t dir = sm_v3_norm(sm_v3(attr[0], attr[1], attr[2]));
+        return sw_marine_sky(dir, sun, light, top, horizon, t, true);
+    }
+    sm_vec3_t pos = sm_v3(local[0], local[1], local[2]);
+    sm_vec3_t eye = sm_v3_sub(scene->camera.position, pos);
+    float dist = sm_v3_len(eye);
+    sm_vec3_t view = sm_v3_mul(eye, 1.f / fmaxf(dist, 0.001f));
+    float x = pos.x, z = pos.z;
+    float a = flow_noise(3.8f*x + 2.5f*z - 2.6f*t, 1.5f*z - x) - 0.5f;
+    float b = flow_noise(2.3f*x + 9.4f*z - 4.f*t, 3.7f*x - z) - 0.5f;
+    float fine = 1.f - smooth_unit((dist - 12.f) / 35.f);
+    float c = fine * (flow_noise(18.f*x - 9.f*z - 5.3f*t, 6.f*x + 9.f*z) - 0.5f);
+    float offshore = smooth_unit((dist - 40.f) / 54.f);
+    if (offshore > 0.f) {
+        float k = 1.f / (1.f + 0.006f*dist);
+        a += offshore * (flow_noise(0.49f*x*k - 0.32f*t, 0.49f*z*k - 0.32f*t) - 0.5f - a);
+        b += offshore * (flow_noise(0.76f*x*k + 0.24f*t, 0.76f*z*k + 0.24f*t) - 0.5f - b);
+    }
+    float chop = mat->emissive.y * (0.08f + 0.18f * fine + 0.20f * offshore);
+    sm_vec3_t n = sm_v3_norm(sm_v3(attr[0] + chop * (a + 0.65f*c),
+        sqrtf(fmaxf(0.01f, 1.f - attr[0]*attr[0] - attr[1]*attr[1])), attr[1] + chop * (b + 0.45f*a)));
+    float nv = clamp01(sm_v3_dot(n, view)), edge = 1.f - nv;
+    float fresnel = 0.02f + 0.94f * edge*edge*edge*edge*edge;
+    sm_vec3_t ray = sm_v3_sub(sm_v3_mul(n, 2.f*nv), view);
+    sm_vec3_t sky = sw_marine_sky(ray, sun, light, top, horizon, t, false);
+    sky = sm_v3_mul(sky, (0.43f + 0.47f*visibility) * (0.26f + 0.74f*smooth_unit(ray.y*6.f + 0.55f))
+                    * (1.f - 0.49f*offshore));
+    float depth = fmaxf(attr[2] + pos.y, 0.05f);
+    float shallow = 1.f / (1.f + 0.24f * depth * depth);
+    float nl = clamp01(sm_v3_dot(n, sun));
+    sm_vec3_t body = sw_mix3(mat->albedo, sm_v3(0.022f, 0.165f, 0.145f), shallow);
+    float scatter = smooth_unit((pos.y + local[3] * 0.38f) * 1.2f);
+    body = sm_v3_mul(body, 0.2f + visibility * (0.29f + nl*0.64f) * clamp01(light.y));
+    body = sm_v3_add(body, sm_v3_mul(sm_v3(0.008f, 0.041f, 0.037f), scatter * visibility * light.y));
+    float half_dot = clamp01(sm_v3_dot(n, sm_v3_norm(sm_v3_add(view, sun))));
+    float glint = 1.f / (1.f + (1.f - half_dot) * (450.f + 1450.f * fine));
+    sm_vec3_t rgb = sw_mix3(body, sky, fresnel);
+    rgb = sm_v3_add(rgb, sm_v3_mul(light, visibility * glint * glint * clamp01(nl * 12.f) * 3.5f));
+    float shore = clamp01(1.f - depth * 0.53f);
+    float strength = fmaxf(shore, local[3] * mat->emissive.z);
+    if (strength > 0.08f) {
+        float bubbles = flow_noise(15.f*x - 4.2f*t, 15.f*z - 1.8f*t);
+        float foam = smooth_unit((strength + 0.7f*a + 0.24f*bubbles - 0.39f) * 2.6f)
+                   * clamp01(0.37f + b + 0.58f*bubbles - 1.35f*fabsf(c));
+        sm_vec3_t froth = sm_v3_add(sm_v3_mul(scene->ambient_sky, 0.48f),
+                                    sm_v3_mul(light, (0.18f + 0.7f*nl)*visibility));
+        rgb = sw_mix3(rgb, froth, foam);
+    }
+    sm_vec3_t haze = sw_marine_sky(sm_v3(-view.x, 0.f, -view.z), sun, light, top, horizon, t, false);
+    return sw_mix3(rgb, sm_v3_mul(haze, 0.66f), smooth_unit((dist - 24.f) / 180.f) * 0.67f);
 }
 
 static float sw_effect(ssc_shade_mode_t mode, sm_vec3_t p, float t,
@@ -1844,7 +1953,9 @@ static void sw_raster_affine_opaque_i32(uint32_t* fb, float* zbuf, uint32_t w,
 static void sw_raster_general(uint32_t* fb, float* zbuf, uint32_t w,
                               int sy0, int sy1, const sw_tri_t* t,
                               const ssc_node_t* node, const sw_shadow_t* map,
-                              float time_sec, sw_receiver_t* capture) {
+                              const ssc_scene_t* scene, const sw_norm_light_t* lights,
+                              sw_receiver_t* capture) {
+    const float time_sec = scene->time_sec;
     int x0 = t->x0, x1 = t->x1;
     int y0 = t->y0 < sy0 ? sy0 : t->y0;
     int y1 = t->y1 > sy1 - 1 ? sy1 - 1 : t->y1;
@@ -2063,6 +2174,17 @@ static void sw_raster_general(uint32_t* fb, float* zbuf, uint32_t w,
             const v4f persp = one / v4_lane(p, 3);
             v4f c = constant ? base : (crow + cdx * off) * persp;
 
+            if (mat->shade == SSC_SHADE_OCEAN || mat->shade == SSC_SHADE_SKY) {
+                float visibility = 1.f;
+                if (rec_sh) {
+                    v4f sh = (shrow + sdx * off) * persp;
+                    visibility -= sw_occlusion(map, sh[0], sh[1], sh[2]);
+                }
+                v4f coord = effect ? sw_mix(local, (lrow + ldx * off) * persp) : v4_splat(0.f);
+                sm_vec3_t rgb = sw_marine_pixel(scene, lights, mat, c, coord, visibility);
+                frow[x] = pack_argb_linear(sw_film(rgb.x), sw_film(rgb.y), sw_film(rgb.z));
+                continue;
+            }
             float alpha = mat->opacity;
             if (rec_sh) {
                 v4f sh = (shrow + sdx * off) * persp;
@@ -2312,17 +2434,19 @@ static bool sw_process_node(const sw_prep_ctx_t* pc, uint16_t ni,
 
     const bool wire        = (mat->shade == SSC_SHADE_WIREFRAME);
     const bool hologram    = (mat->shade == SSC_SHADE_HOLOGRAM);
-    const bool double_side = mat->double_sided || hologram;
+    const bool ocean       = (mat->shade == SSC_SHADE_OCEAN);
+    const bool sky_dome    = (mat->shade == SSC_SHADE_SKY);
+    const bool double_side = mat->double_sided || hologram || sky_dome;
     const bool flat        = mat->flat;
     const bool need_shadow = (pc->shadow != NULL) && mat->receive_shadow;
-    const bool has_effect  = (mat->shade >= SSC_SHADE_GLOW && mat->shade != SSC_SHADE_CATCHER);
-    const bool need_wnrm   = !flat && mat->shade != SSC_SHADE_UNLIT && mat->shade < SSC_SHADE_GLOW;
-    const bool need_wpos   = flat || (!flat && mat->shade != SSC_SHADE_UNLIT &&
+    const bool has_effect  = (mat->shade >= SSC_SHADE_GLOW && mat->shade != SSC_SHADE_CATCHER && !sky_dome);
+    const bool need_wnrm   = !flat && mat->shade != SSC_SHADE_UNLIT && (mat->shade < SSC_SHADE_GLOW || ocean);
+    const bool need_wpos   = flat || ocean || sky_dome || (!flat && mat->shade != SSC_SHADE_UNLIT &&
                                       mat->shade != SSC_SHADE_NORMALS && mat->shade < SSC_SHADE_GLOW &&
                                       !(mat->shade == SSC_SHADE_LAMBERT && mat->rim_strength <= 0.001f));
-    const bool lit4        = need_wnrm && !hologram && mat->shade != SSC_SHADE_NORMALS;
+    const bool lit4        = need_wnrm && !hologram && !ocean && !sky_dome && mat->shade != SSC_SHADE_NORMALS;
     /* Opaque triangles with plain interpolated color use the 32-bit rasterizers. */
-    const bool simple      = !wire && !mat->texture && !mat->blend && !has_effect && !hologram;
+    const bool simple      = !wire && !mat->texture && !mat->blend && !has_effect && !hologram && !ocean && !sky_dome;
 
     /* Inverse-transpose columns, with the sign of the determinant. */
     sm_vec3_t normal[3] = {sm_v3(1, 0, 0), sm_v3(0, 1, 0), sm_v3(0, 0, 1)};
@@ -2410,7 +2534,10 @@ static bool sw_process_node(const sw_prep_ctx_t* pc, uint16_t ni,
                 sw_pvert_t* pv = dst[i] = &pverts[vi];
                 if (need_wpos) v4_store(pv->world, sw_transform(&world_mat, v));
                 if (need_shadow) v4_store(pv->shadow, sw_transform(&light_mat, v));
-                if (has_effect) {
+                if (ocean) {
+                    v4_store(pv->local, v4_load(pv->world));
+                    pv->local[3] = v->u;
+                } else if (has_effect) {
                     sm_vec3_t p = (mat->shade == SSC_SHADE_WATER) ? sm_v3(v->r, v->g, v->b) : v->pos;
                     v4_store(pv->local, (v4f){p.x, p.y, p.z, 0.0f});
                 } else if (wire && mat->texture) {
@@ -2778,7 +2905,7 @@ SW_HOT void sw_raster_opaque(const sw_prep_ctx_t* pc, int sy0, int sy1,
         sw_raster_affine_opaque_i32(pc->dst_argb, depth, pc->width, sy0, sy1, t, pc->shadow, capture);
     } else {
         sw_raster_general(pc->dst_argb, depth, pc->width, sy0, sy1, t,
-                          &pc->scene->nodes[t->node_idx], pc->shadow, pc->scene->time_sec, capture);
+                          &pc->scene->nodes[t->node_idx], pc->shadow, pc->scene, pc->lights, capture);
     }
 }
 
@@ -2817,7 +2944,6 @@ static void sw_raster_strip_job(int tid, int nthreads, void* raw) {
     float* zbuf = st->zbuf;
     const uint32_t w = pc->width, h = pc->height;
     const sw_shadow_t* shadow = pc->shadow;
-    const float time_sec = scene->time_sec;
     const bool has_layer = pc->layer_begin < pc->layer_end;
     const sw_clear_ctx_t clear = {
         .fb = fb, .zbuf = zbuf, .w = w, .h = h,
@@ -2967,7 +3093,7 @@ static void sw_raster_strip_job(int tid, int nthreads, void* raw) {
         for (uint32_t bi = 0; bi < bbin->count; ++bi) {
             const sw_tri_t* t = &btris[bbin->items[bi]];
             sw_raster_general(fb, zbuf, w, sy0, sy1, t,
-                              &scene->nodes[t->node_idx], shadow, time_sec, NULL);
+                              &scene->nodes[t->node_idx], shadow, scene, pc->lights, NULL);
         }
     }
 }

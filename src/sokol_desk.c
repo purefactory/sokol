@@ -17,6 +17,14 @@
 #include "backends/backend_iface.h"
 #include "frame_cache.h"
 
+#define SDESK_MAX_PENDING 2u
+
+typedef struct {
+    uint64_t            submit_us;
+    sdesk_frame_stats_t stats;
+    sdesk_frame_use_t   frame_use;
+} sdesk_pending_slot_t;
+
 struct sdesk_ctx {
     const sdesk_backend_ops_t* ops;
     void*                      backend_state;
@@ -27,13 +35,22 @@ struct sdesk_ctx {
     bool                       enable_sokol_gfx;
     uint32_t*                  fb_pixels;
     uint32_t                   fb_cap;
-    bool                       pending, acquired;
-    uint64_t                   submit_us;
-    sdesk_frame_stats_t        pending_stats;
+    sdesk_pending_slot_t       pending[SDESK_MAX_PENDING];
+    uint32_t                   pending_head;
+    uint32_t                   pending_count;
+    uint32_t                   pipeline_depth;
+    bool                       acquired;
     sdesk_frame_cache_t        cache;
-    sdesk_frame_use_t          frame_use; /* decision for the current submission */
     ssc_present_target_t       present;   /* optional direct-present canvas rect */
 };
+
+static uint32_t effective_pipeline_depth(const sdesk_ctx_t* ctx) {
+    if (!ctx || !ctx->ops) return 1u;
+    uint32_t cap = ctx->ops->max_in_flight > 1u ? ctx->ops->max_in_flight : 1u;
+    if (cap > SDESK_MAX_PENDING) cap = SDESK_MAX_PENDING;
+    uint32_t want = ctx->pipeline_depth > 1u ? ctx->pipeline_depth : 1u;
+    return want < cap ? want : cap;
+}
 
 /* Ordered by preferred hardware capability when SDESK_BACKEND_AUTO is used. */
 static const sdesk_backend_ops_t* const k_backends[] = {
@@ -222,6 +239,7 @@ sdesk_ctx_t* sdesk_create(const sdesk_config_t* cfg) {
     ctx->height = (cfg && cfg->height > 0u) ? cfg->height : 380u;
     ctx->target_fps = cfg ? cfg->target_fps : 60u;
     ctx->enable_sokol_gfx = cfg ? cfg->enable_sokol_gfx : true;
+    ctx->pipeline_depth = 1u;
 
     sdesk_probe_hardware(&ctx->hw_caps);
     if (!sdesk_ensure_fb(ctx, ctx->width, ctx->height)) {
@@ -239,14 +257,14 @@ sdesk_ctx_t* sdesk_create(const sdesk_config_t* cfg) {
 }
 
 bool sdesk_switch_backend(sdesk_ctx_t* ctx, sdesk_backend_kind_t kind) {
-    if (!ctx || ctx->pending) return false;
+    if (!ctx || ctx->pending_count != 0u) return false;
     if (kind != SDESK_BACKEND_SW_NEON && kind != SDESK_BACKEND_DUMMY)
         sdesk_probe_hardware(&ctx->hw_caps);
     return sdesk_activate_backend(ctx, kind);
 }
 
 bool sdesk_resize(sdesk_ctx_t* ctx, uint32_t width, uint32_t height) {
-    if (!ctx || ctx->pending || width == 0u || height == 0u) return false;
+    if (!ctx || ctx->pending_count != 0u || width == 0u || height == 0u) return false;
     if (!sdesk_ensure_fb(ctx, width, height)) return false;
     if (ctx->ops->resize && !ctx->ops->resize(ctx->backend_state, width, height)) return false;
     ctx->width = width;
@@ -330,9 +348,15 @@ static void present_copy_rows(const ssc_present_target_t* t, const uint32_t* pix
 }
 
 static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
-                     uint32_t* dst, sdesk_frame_stats_t* out_stats, bool copy_reused) {
-    if (!ctx || ctx->pending || !scene || !scene->nodes ||
+                     uint32_t* dst, sdesk_frame_stats_t* out_stats,
+                     sdesk_frame_use_t* out_use, bool copy_reused, bool allow_pipelined) {
+    if (!ctx || !scene || !scene->nodes ||
         scene->node_count > scene->node_capacity || scene->node_count > SSC_NODE_LIMIT) return false;
+    if (allow_pipelined) {
+        if (ctx->acquired || ctx->pending_count >= effective_pipeline_depth(ctx)) return false;
+    } else if (ctx->pending_count != 0u) {
+        return false;
+    }
     for (uint32_t i = 0; i < scene->node_count; ++i) {
         const ssc_node_t* n = &scene->nodes[i];
         if (!n->visible || !n->active || !n->mesh) continue;
@@ -349,8 +373,9 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
     /* Native present goes straight into the canvas via the backend; without
      * it the frame is rendered to memory and published with a row copy. */
     const bool gpu_present = present && ctx->ops->set_present_target;
-    ctx->frame_use = sdesk_frame_begin(&ctx->cache, scene, ctx->width, ctx->height);
-    if (ctx->frame_use == SDESK_FRAME_REUSE) {
+    sdesk_frame_use_t frame_use = sdesk_frame_begin(&ctx->cache, scene, ctx->width, ctx->height);
+    if (out_use) *out_use = frame_use;
+    if (frame_use == SDESK_FRAME_REUSE) {
         if (present) {
             /* The window canvas may have been rebuilt (new shm, cleared to 0)
              * since the last render — a resize drag triggers this on every
@@ -375,7 +400,8 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
          * partial frame. Stay on CPU until an explicit switch retries the GPU. */
         if (gpu_present) ctx->ops->set_present_target(ctx->backend_state, NULL);
         sdesk_frame_invalidate(&ctx->cache);
-        ctx->frame_use = SDESK_FRAME_RENDER;
+        if (out_use) *out_use = SDESK_FRAME_RENDER;
+        if (ctx->pending_count != 0u) return false;
         if (!ctx->ops->gpu_accelerated || !try_backend(ctx, &sdesk_backend_sw_neon)) return false;
         *out_stats = (sdesk_frame_stats_t){0};
         render_dst = dst ? dst : ctx->fb_pixels;
@@ -390,7 +416,7 @@ static bool dispatch(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
     if (present && !gpu_present && render_dst)
         present_copy_rows(&ctx->present, render_dst, ctx->width);
     /* Without a destination the pixels arrive in ssc_acquire. */
-    if (render_dst && ctx->frame_use == SDESK_FRAME_RETAIN)
+    if (render_dst && frame_use == SDESK_FRAME_RETAIN)
         sdesk_frame_store(&ctx->cache, render_dst, ctx->width, out_stats);
     return true;
 }
@@ -399,6 +425,16 @@ void ssc_set_present_target(sdesk_ctx_t* ctx, const ssc_present_target_t* target
     if (!ctx) return;
     if (target && target->valid) ctx->present = *target;
     else memset(&ctx->present, 0, sizeof(ctx->present));
+}
+
+uint32_t ssc_set_pipeline_depth(sdesk_ctx_t* ctx, uint32_t depth) {
+    if (!ctx) return 1u;
+    if (ctx->pending_count == 0u) {
+        if (depth < 1u) depth = 1u;
+        if (depth > SDESK_MAX_PENDING) depth = SDESK_MAX_PENDING;
+        ctx->pipeline_depth = depth;
+    }
+    return effective_pipeline_depth(ctx);
 }
 
 bool sdesk_internal_render_scene(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
@@ -411,48 +447,58 @@ bool sdesk_internal_render_scene(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
     /* Legacy contract: a NULL out_argb renders into the internal framebuffer
      * unless a direct-present target can take the frame instead. */
     if (!dst && !present) dst = ctx->fb_pixels;
-    if (!dispatch(ctx, scene, dst, &stats, true)) return false;
+    if (!dispatch(ctx, scene, dst, &stats, NULL, true, false)) return false;
     if (out_stats) *out_stats = stats;
     return true;
 }
 
 bool ssc_render_if_changed(sdesk_ctx_t* ctx, const ssc_scene_t* scene, uint32_t* out_argb,
                            sdesk_frame_stats_t* out_stats) {
-    return out_argb && out_stats && dispatch(ctx, scene, out_argb, out_stats, false);
+    return out_argb && out_stats && dispatch(ctx, scene, out_argb, out_stats, NULL, false, false);
 }
 
 bool ssc_submit(sdesk_ctx_t* ctx, const ssc_scene_t* scene) {
-    if (!ctx || ctx->pending) return false;
-    ctx->submit_us = sdesk_now_us();
-    ctx->pending = dispatch(ctx, scene, NULL, &ctx->pending_stats, false);
-    return ctx->pending;
+    if (!ctx || ctx->acquired || ctx->pending_count >= effective_pipeline_depth(ctx)) return false;
+    uint32_t idx = (ctx->pending_head + ctx->pending_count) % SDESK_MAX_PENDING;
+    sdesk_pending_slot_t* slot = &ctx->pending[idx];
+    slot->submit_us = sdesk_now_us();
+    slot->frame_use = SDESK_FRAME_RENDER;
+    if (!dispatch(ctx, scene, NULL, &slot->stats, &slot->frame_use, false, true)) return false;
+    ctx->pending_count++;
+    return true;
 }
 
 bool ssc_acquire(sdesk_ctx_t* ctx, ssc_frame_view_t* view, sdesk_frame_stats_t* stats) {
-    if (!ctx || !view || !ctx->pending || ctx->acquired) return false;
+    if (!ctx || !view || ctx->pending_count == 0u || ctx->acquired) return false;
+    sdesk_pending_slot_t* slot = &ctx->pending[ctx->pending_head];
     *view = (ssc_frame_view_t){ctx->fb_pixels, ctx->width, ctx->height, ctx->width};
-    if (ctx->frame_use == SDESK_FRAME_REUSE) {
+    if (slot->frame_use == SDESK_FRAME_REUSE) {
         view->pixels = ctx->cache.pixels;
     } else if (ctx->ops->acquire) {
         if (!ctx->ops->acquire(ctx->backend_state, view)) {
             /* The caller may already have changed the scene. Never replay
              * it for a different frame after async device loss. */
-            ctx->pending = false;
+            ctx->pending_count = 0u;
+            ctx->pending_head = 0u;
+            ctx->acquired = false;
             *view = (ssc_frame_view_t){0};
             (void)try_backend(ctx, &sdesk_backend_sw_neon);
             return false;
         }
-        ctx->pending_stats.draw_us = (uint32_t)(sdesk_now_us() - ctx->submit_us);
-        if (ctx->frame_use == SDESK_FRAME_RETAIN)
-            sdesk_frame_store(&ctx->cache, view->pixels, view->stride_pixels, &ctx->pending_stats);
+        slot->stats.draw_us = (uint32_t)(sdesk_now_us() - slot->submit_us);
+        if (slot->frame_use == SDESK_FRAME_RETAIN)
+            sdesk_frame_store(&ctx->cache, view->pixels, view->stride_pixels, &slot->stats);
     }
     ctx->acquired = true;
-    if (stats) *stats = ctx->pending_stats;
+    if (stats) *stats = slot->stats;
     return true;
 }
 
 void ssc_release(sdesk_ctx_t* ctx) {
-    if (!ctx || !ctx->acquired) return;
-    if (ctx->ops->release && ctx->frame_use != SDESK_FRAME_REUSE) ctx->ops->release(ctx->backend_state);
-    ctx->pending = ctx->acquired = false;
+    if (!ctx || !ctx->acquired || ctx->pending_count == 0u) return;
+    sdesk_pending_slot_t* slot = &ctx->pending[ctx->pending_head];
+    if (ctx->ops->release && slot->frame_use != SDESK_FRAME_REUSE) ctx->ops->release(ctx->backend_state);
+    ctx->pending_head = (ctx->pending_head + 1u) % SDESK_MAX_PENDING;
+    ctx->pending_count--;
+    ctx->acquired = false;
 }

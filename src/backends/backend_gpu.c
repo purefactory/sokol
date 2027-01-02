@@ -241,7 +241,7 @@ static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
     } \
     const sdesk_backend_ops_t sdesk_backend_##tag = { \
         .kind = SDESK_BACKEND_##api, .id = #tag, .display_name = label, \
-        .gpu_accelerated = true, .required_cap = cap, .driver = gpu_driver, \
+        .gpu_accelerated = true, .required_cap = cap, .max_in_flight = 2u, .driver = gpu_driver, \
         .create = tag##_create, .render_scene = gpu_render, .destroy = gpu_destroy, \
         .acquire = gpu_acquire, .release = gpu_release \
     }
