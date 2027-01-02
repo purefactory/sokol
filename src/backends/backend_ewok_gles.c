@@ -618,13 +618,18 @@ static void draw_bg_and_grid(ewok_gles_state_t* st, const ssc_scene_t* scene,
          * row), so lerped band edges reproduce the 2-triangle quad exactly.
          * On tile-per-triangle rasterizers a single screen-filling triangle
          * only engages one workgroup (measured ~7ms for the 2-tri bg quad);
-         * 32 bands give 64 independent workgroups instead. */
-        enum { BG_BANDS = 32 };
-        gles_col_vert_t quad[BG_BANDS * 6];
+         * 32 bands give 64 independent workgroups instead.
+         * Pixel-ordered rasterizers (Apple9 kind-7 pixord/pixfast) are the
+         * opposite: every pixel walks the candidates binned to its tile, so
+         * MORE bands = MORE candidates per tile = slower.  There a single
+         * quad (2 tris, 2 candidates everywhere) is optimal. */
+        enum { BG_BANDS_MAX = 32 };
+        const int bands = (st->gpu_ver == 8132u) ? 1 : BG_BANDS_MAX;
+        gles_col_vert_t quad[BG_BANDS_MAX * 6];
         gles_col_vert_t* q = quad;
-        for (int b = 0; b < BG_BANDS; ++b) {
-            float t0 = (float)b / (float)BG_BANDS;
-            float t1 = (float)(b + 1) / (float)BG_BANDS;
+        for (int b = 0; b < bands; ++b) {
+            float t0 = (float)b / (float)bands;
+            float t1 = (float)(b + 1) / (float)bands;
             float y0 = 1.0f - 2.0f * t0;
             float y1 = 1.0f - 2.0f * t1;
             float r0 = tr + (br - tr) * t0, g0 = tg + (bg - tg) * t0, b0 = tb + (bb - tb) * t0;
@@ -647,7 +652,7 @@ static void draw_bg_and_grid(ewok_gles_state_t* st, const ssc_scene_t* scene,
         glDisableVertexAttribArray(2);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(gles_col_vert_t), &quad[0].x);
         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(gles_col_vert_t), &quad[0].r);
-        glDrawArrays(GL_TRIANGLES, 0, BG_BANDS * 6);
+        glDrawArrays(GL_TRIANGLES, 0, bands * 6);
         stats->draw_calls++;
     }
 
