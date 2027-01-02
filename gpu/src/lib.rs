@@ -8,6 +8,7 @@ use std::{
 };
 
 mod cull;
+mod external;
 mod pipeline;
 mod renderer;
 mod resources;
@@ -79,7 +80,15 @@ const _: () = assert!(
 
 // Driver presence alone is not evidence of acceleration. In particular,
 // software Vulkan ICDs and llvmpipe must not preempt the NEON renderer.
-fn adapters(kind: u32) -> Vec<(wgpu::Adapter, u32, String)> {
+fn adapters(
+    kind: u32,
+) -> Vec<(
+    wgpu::Instance,
+    Option<std::sync::Arc<external::ExternalBridge>>,
+    wgpu::Adapter,
+    u32,
+    String,
+)> {
     use wgpu::{Backend, Backends, DeviceType};
     let drivers = match kind {
         VULKAN => Backends::VULKAN,
@@ -91,10 +100,36 @@ fn adapters(kind: u32) -> Vec<(wgpu::Adapter, u32, String)> {
     if drivers.is_empty() {
         return vec![];
     }
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: drivers,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
+    #[cfg(target_os = "linux")]
+    let (instance, external_bridge) = {
+        if let Some(bridge) = external::ExternalBridge::try_new().map(std::sync::Arc::new) {
+            let dh = Box::new(external::InstanceDisplayProxy(
+                bridge.display_handle_for_instance(),
+            ));
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(dh);
+            desc.backends = drivers;
+            (wgpu::Instance::new(desc), Some(bridge))
+        } else {
+            (
+                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: drivers,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                }),
+                None,
+            )
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (instance, external_bridge): (
+        wgpu::Instance,
+        Option<std::sync::Arc<external::ExternalBridge>>,
+    ) = (
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: drivers,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        }),
+        None,
+    );
     let mut result = Vec::new();
     for adapter in block_on(instance.enumerate_adapters(drivers)) {
         let info = adapter.get_info();
@@ -121,9 +156,15 @@ fn adapters(kind: u32) -> Vec<(wgpu::Adapter, u32, String)> {
             Backend::Gl if kind == WEBGPU => (WEBGPU, "OpenGL"),
             _ => continue,
         };
-        result.push((adapter, api, format!("{label}: {}", info.name)));
+        result.push((
+            instance.clone(),
+            external_bridge.clone(),
+            adapter,
+            api,
+            format!("{label}: {}", info.name),
+        ));
     }
-    result.sort_by_key(|(a, _, _)| {
+    result.sort_by_key(|(_, _, a, _, _)| {
         let i = a.get_info();
         (
             i.backend == Backend::Gl,
@@ -138,7 +179,7 @@ extern "C" fn sdesk_gpu_probe() -> u32 {
     catch_unwind(|| {
         adapters(WEBGPU)
             .iter()
-            .fold(0, |mask, (_, api, _)| mask | 1 << WEBGPU | 1 << api)
+            .fold(0, |mask, (_, _, _, api, _)| mask | 1 << WEBGPU | 1 << api)
     })
     .unwrap_or(0)
 }
@@ -152,8 +193,8 @@ unsafe extern "C" fn sdesk_gpu_create(
     cap: usize,
 ) -> *mut Renderer {
     catch_unwind(|| {
-        for (adapter, _, label) in adapters(kind) {
-            if let Some(gpu) = Renderer::new(adapter, width, height) {
+        for (instance, external_bridge, adapter, _, label) in adapters(kind) {
+            if let Some(gpu) = Renderer::new(instance, external_bridge, adapter, width, height) {
                 // Printable ASCII without JSON escape characters, NUL terminated.
                 let out = unsafe { slice::from_raw_parts_mut(name, cap) };
                 for (dst, c) in out.iter_mut().take(cap - 1).zip(label.bytes()) {
@@ -214,6 +255,48 @@ unsafe extern "C" fn sdesk_gpu_acquire(gpu: *mut Renderer, stride: *mut u32) -> 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sdesk_gpu_release(gpu: *mut Renderer) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe { (*gpu).release() }));
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sdesk_gpu_enable_external(gpu: *mut Renderer) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe { (*gpu).enable_external() })).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sdesk_gpu_set_external_overlay(
+    gpu: *mut Renderer,
+    overlay: *const TextureData,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (*gpu).set_external_overlay(overlay.as_ref())
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sdesk_gpu_render_external(
+    gpu: *mut Renderer,
+    globals: *const Globals,
+    draws: *const Draw,
+    count: u32,
+    bounds: *const [f32; 8],
+    out_frame: *mut external::ExternalFrame,
+    stats: *mut u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let g = &*globals;
+        let draws = slice::from_raw_parts(draws, count as usize);
+        let Some((frame, calls, reused)) = (*gpu).render_external(g, draws, bounds.as_ref()) else {
+            return false;
+        };
+        if !out_frame.is_null() {
+            *out_frame = frame;
+        }
+        *stats = calls;
+        *stats.add(1) = reused;
+        true
+    }))
+    .unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]

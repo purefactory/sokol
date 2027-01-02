@@ -47,6 +47,14 @@ typedef struct sdesk_backend_ops {
      * present directly, and the caller then renders into its own buffer. */
     void (*set_present_target)(void* state, const ssc_present_target_t* target);
 
+    /* Optional Desk-GPU zero-readback external present hooks. */
+    bool (*enable_external)(void* state);
+    bool (*set_external_overlay)(void* state, const ssc_texture_t* overlay);
+    bool (*render_external)(void* state, const ssc_scene_t* scene,
+                            uint32_t width, uint32_t height,
+                            sdesk_external_frame_t* out_frame,
+                            sdesk_frame_stats_t* out_stats);
+
     /* Returns true if `sokol_gfx.h` is active inside this backend. */
     bool (*is_sokol_gfx_active)(void* state);
 

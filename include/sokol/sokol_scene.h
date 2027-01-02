@@ -239,6 +239,15 @@ void ssc_release(sdesk_ctx_t* ctx);
  * frames pending. Returns the active depth supported by the current backend. */
 uint32_t ssc_set_pipeline_depth(sdesk_ctx_t* ctx, uint32_t depth);
 
+/* Desk-GPU v1.4: zero-readback external swapchain present. */
+bool sdesk_enable_external_present(sdesk_ctx_t* ctx);
+/* Cache straight-alpha ARGB8888 for external resolve. Pixels are borrowed
+ * only during this call. NULL disables the overlay. */
+bool ssc_set_external_overlay(sdesk_ctx_t* ctx, const ssc_texture_t* overlay);
+bool ssc_render_external(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
+                         sdesk_external_frame_t* out_frame,
+                         sdesk_frame_stats_t* out_stats);
+
 #ifdef __cplusplus
 }
 #endif

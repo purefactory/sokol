@@ -33,6 +33,13 @@ extern bool sdesk_gpu_render(void* gpu, const gpu_globals_t* globals, const gpu_
 extern bool sdesk_gpu_compute(const void* gpu);
 extern const uint32_t* sdesk_gpu_acquire(void* gpu, uint32_t* stride);
 extern void sdesk_gpu_release(void* gpu);
+extern bool sdesk_gpu_enable_external(void* gpu);
+extern bool sdesk_gpu_set_external_overlay(void* gpu, const ssc_texture_t* overlay);
+extern bool sdesk_gpu_render_external(void* gpu, const gpu_globals_t* globals,
+                                      const gpu_draw_t* draws, uint32_t count,
+                                      const sm_vec4_t* bounds,
+                                      sdesk_external_frame_t* out_frame,
+                                      uint32_t stats[2]);
 extern void sdesk_gpu_destroy(void* gpu);
 
 typedef struct {
@@ -108,10 +115,19 @@ static int compare_draws(const void* a, const void* b) {
     return (int)x->index - (int)y->index;
 }
 
-static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
-                       uint32_t w, uint32_t h, sdesk_frame_stats_t* stats) {
-    uint64_t start = sdesk_now_us();
-    gpu_state_t* st = state;
+static bool gpu_enable_external(void* state) {
+    return sdesk_gpu_enable_external(((gpu_state_t*)state)->gpu);
+}
+
+static bool gpu_overlay(void* state, const ssc_texture_t* overlay) {
+    return sdesk_gpu_set_external_overlay(((gpu_state_t*)state)->gpu, overlay);
+}
+
+static bool gpu_prepare_scene(gpu_state_t* st, const ssc_scene_t* s,
+                              uint32_t w, uint32_t h,
+                              gpu_globals_t* out_g, sm_vec4_t out_bounds[2],
+                              uint32_t* out_used, uint32_t* out_verts,
+                              uint32_t* out_tris, bool* out_indirect) {
     if (!st->capacity || s->node_count > st->capacity) {
         uint32_t capacity = st->capacity ? st->capacity : 256;
         while (capacity < s->node_count) capacity *= 2;
@@ -157,21 +173,18 @@ static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
         ++count;
     }
     bool shadows = casts && receives && s->lights[0].enabled && sm_v3_len(s->lights[0].direction) > 1e-6f;
-    /* Opt-in for a single homogeneous opaque batch. Keep ordered draws
-     * and off-camera shadow casters on the regular submission path. */
     bool indirect = s->gpu_culling && !shadows && count >= 256 && sorted &&
                     !(st->order[0].flags & (BLEND | WIRE)) &&
                     st->order[0].flags == st->order[count-1].flags &&
                     st->order[0].mesh == st->order[count-1].mesh &&
                     st->order[0].texture == st->order[count-1].texture &&
                     sdesk_gpu_compute(st->gpu);
-    sm_vec4_t bounds[2];
     if (indirect) {
         const ssc_mesh_t* m = s->nodes[st->order[0].index].mesh;
         indirect = m->bounds_valid;
         if (indirect) {
-            bounds[0] = vec(m->bounds_min, 1);
-            bounds[1] = vec(m->bounds_max, 1);
+            out_bounds[0] = vec(m->bounds_min, 1);
+            out_bounds[1] = vec(m->bounds_max, 1);
         }
     }
     sm_vec3_t lo = sm_v3(FLT_MAX,FLT_MAX,FLT_MAX), hi = sm_v3_mul(lo,-1);
@@ -215,8 +228,49 @@ static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
         g.sky.w = 1;
         g.shadow = shadow_vp(sm_v3_norm(s->lights[0].direction), lo, hi);
     }
+    *out_g = g;
+    *out_used = used;
+    *out_verts = verts;
+    *out_tris = tris;
+    *out_indirect = indirect && used >= 256;
+    return true;
+}
+
+static bool gpu_render_external(void* state, const ssc_scene_t* s,
+                                uint32_t w, uint32_t h,
+                                sdesk_external_frame_t* out_frame,
+                                sdesk_frame_stats_t* stats) {
+    uint64_t start = sdesk_now_us();
+    gpu_state_t* st = state;
+    gpu_globals_t g;
+    sm_vec4_t bounds[2];
+    uint32_t used = 0, verts = 0, tris = 0;
+    bool indirect = false;
+    if (!gpu_prepare_scene(st, s, w, h, &g, bounds, &used, &verts, &tris, &indirect))
+        return false;
+    uint32_t counters[2] = {0, 0};
+    if (!sdesk_gpu_render_external(st->gpu, &g, st->draws, used,
+                                   indirect ? bounds : NULL, out_frame, counters))
+        return false;
+    if (stats) *stats = (sdesk_frame_stats_t){
+        .draw_us = (uint32_t)(sdesk_now_us() - start), .vertices_submitted = verts,
+        .triangles_submitted = tris, .triangles_rendered = tris,
+        .draw_calls = counters[0], .triangles_reused = counters[1], .indirect_draws = indirect
+    };
+    return true;
+}
+
+static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
+                       uint32_t w, uint32_t h, sdesk_frame_stats_t* stats) {
+    uint64_t start = sdesk_now_us();
+    gpu_state_t* st = state;
+    gpu_globals_t g;
+    sm_vec4_t bounds[2];
+    uint32_t used = 0, verts = 0, tris = 0;
+    bool indirect = false;
+    if (!gpu_prepare_scene(st, s, w, h, &g, bounds, &used, &verts, &tris, &indirect))
+        return false;
     uint32_t counters[2];
-    indirect = indirect && used >= 256;
     if (!sdesk_gpu_render(st->gpu, &g, st->draws, used, indirect ? bounds : NULL, counters)) return false;
     if (dst) {
         ssc_frame_view_t view;
@@ -243,7 +297,9 @@ static bool gpu_render(void* state, const ssc_scene_t* s, uint32_t* dst,
         .kind = SDESK_BACKEND_##api, .id = #tag, .display_name = label, \
         .gpu_accelerated = true, .required_cap = cap, .max_in_flight = 2u, .driver = gpu_driver, \
         .create = tag##_create, .render_scene = gpu_render, .destroy = gpu_destroy, \
-        .acquire = gpu_acquire, .release = gpu_release \
+        .acquire = gpu_acquire, .release = gpu_release, \
+        .enable_external = gpu_enable_external, .render_external = gpu_render_external, \
+        .set_external_overlay = gpu_overlay \
     }
 GPU_BACKEND(webgpu, WEBGPU, "WebGPU (wgpu)", SDESK_CAP_WEBGPU);
 GPU_BACKEND(vulkan, VULKAN, "Vulkan", SDESK_CAP_VULKAN_HW);

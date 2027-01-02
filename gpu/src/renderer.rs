@@ -1,4 +1,5 @@
 use crate::cull::{Culler, Frustum};
+use crate::external::{ExternalBridge, ExternalFrame};
 use crate::{
     CAST, Draw, Globals, INDEX32, Instance, SHADOW_ONLY, WIRE, block_on,
     pipeline::*,
@@ -259,9 +260,85 @@ struct Batch {
     end: u32,
 }
 
+struct ExternalTarget {
+    overlay: Option<(Texture, BindGroup)>,
+    /* surface must drop before bridge so wl_display outlives vkDestroySwapchainKHR. */
+    surface: Surface<'static>,
+    _bridge: Arc<ExternalBridge>,
+    present_mode: PresentMode,
+    alpha_mode: CompositeAlphaMode,
+    configured: (u32, u32),
+    size: (u32, u32, u32),
+    color: Option<TextureView>,
+    depth: Option<TextureView>,
+    resolve_group: Option<BindGroup>,
+}
+
+impl ExternalTarget {
+    fn ensure_targets(
+        &mut self,
+        device: &Device,
+        layouts: &Layouts,
+        size: (u32, u32, u32),
+    ) -> Option<()> {
+        let (w, h, aa) = size;
+        let scale = if aa == 2 { 2 } else { 1 };
+        let limits = device.limits();
+        if w == 0 || h == 0 || w.max(h) > limits.max_texture_dimension_2d / scale {
+            return None;
+        }
+        if self.configured != (w, h) {
+            self.surface.configure(
+                device,
+                &SurfaceConfiguration {
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    format: EXTERNAL_COLOR,
+                    width: w,
+                    height: h,
+                    present_mode: self.present_mode,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: self.alpha_mode,
+                    view_formats: vec![],
+                    color_space: SurfaceColorSpace::Auto,
+                },
+            );
+            self.configured = (w, h);
+        }
+        if self.size != size || self.color.is_none() {
+            let color = texture(
+                device,
+                w * scale,
+                h * scale,
+                COLOR,
+                TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&Default::default());
+            let depth = texture(device, w * scale, h * scale, DEPTH, TextureUsages::empty())
+                .create_view(&Default::default());
+            let group = device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &layouts.resolve,
+                entries: &[BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&color),
+                }],
+            });
+            self.color = Some(color);
+            self.depth = Some(depth);
+            self.resolve_group = Some(group);
+            self.size = size;
+        }
+        Some(())
+    }
+}
+
 pub struct Renderer {
     pub compute: bool,
     culler: Option<Culler>,
+    external: Option<ExternalTarget>,
+    instance: wgpu::Instance,
+    external_bridge: Option<Arc<ExternalBridge>>,
+    adapter: Adapter,
     device: Device,
     queue: Queue,
     failed: Arc<AtomicBool>,
@@ -282,7 +359,13 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(adapter: Adapter, width: u32, height: u32) -> Option<Self> {
+    pub fn new(
+        instance: wgpu::Instance,
+        external_bridge: Option<Arc<ExternalBridge>>,
+        adapter: Adapter,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
         let compute = Culler::supported(&adapter);
         let limits = if compute {
             Limits::downlevel_defaults()
@@ -365,6 +448,10 @@ impl Renderer {
         Some(Self {
             compute,
             culler: None,
+            external: None,
+            instance,
+            external_bridge,
+            adapter,
             device,
             queue,
             failed,
@@ -675,6 +762,224 @@ impl Renderer {
         if let Some(t) = &mut self.targets {
             t.release();
         }
+    }
+
+    pub fn enable_external(&mut self) -> bool {
+        if self.external.is_some() {
+            return true;
+        }
+        if self.failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let dbg = std::env::var("DESK_GPU_DEBUG").as_deref() == Ok("1");
+        let Some(bridge) = self.external_bridge.clone() else {
+            if dbg { eprintln!("sdesk-gpu: enable_external: no ExternalBridge attached to instance"); }
+            return false;
+        };
+        let Some(surface) = bridge.create_surface(&self.instance) else {
+            if dbg { eprintln!("sdesk-gpu: enable_external: create_surface() failed"); }
+            return false;
+        };
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.formats.contains(&EXTERNAL_COLOR) {
+            if dbg { eprintln!("sdesk-gpu: enable_external: formats={:?} missing Bgra8Unorm", caps.formats); }
+            return false;
+        }
+        let present_mode = if caps.present_modes.contains(&PresentMode::Immediate) {
+            PresentMode::Immediate
+        } else if caps.present_modes.contains(&PresentMode::Mailbox) {
+            PresentMode::Mailbox
+        } else {
+            PresentMode::Fifo
+        };
+        let alpha_mode = if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
+            CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(CompositeAlphaMode::Auto)
+        };
+        self.external = Some(ExternalTarget {
+            overlay: None,
+            surface,
+            _bridge: bridge,
+            present_mode,
+            alpha_mode,
+            configured: (0, 0),
+            size: (0, 0, 0),
+            color: None,
+            depth: None,
+            resolve_group: None,
+        });
+        true
+    }
+
+    pub fn set_external_overlay(&mut self, overlay: Option<&crate::TextureData>) -> bool {
+        let Some(ext) = self.external.as_mut() else {
+            return false;
+        };
+        let Some(src) = overlay else {
+            ext.overlay = None;
+            return true;
+        };
+        let (w, h) = (src.width, src.height);
+        if w.max(h) > self.device.limits().max_texture_dimension_2d {
+            return false;
+        }
+        if let Some((tex, _)) = &ext.overlay
+            && (tex.width() != w || tex.height() != h)
+        {
+            ext.overlay = None;
+        }
+        let (tex, _) = ext.overlay.get_or_insert_with(|| {
+            let tex = texture(
+                &self.device,
+                w,
+                h,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            );
+            let view = tex.create_view(&Default::default());
+            let group = self.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("external overlay"),
+                layout: &self.layouts.material,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                }],
+            });
+            (tex, group)
+        });
+        // The submitter owns src until write_texture has staged its bytes.
+        let pixels = unsafe { slice::from_raw_parts(src.pixels, w as usize * h as usize) };
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::cast_slice(pixels),
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: None,
+            },
+            tex.size(),
+        );
+        !self.failed.load(Ordering::Relaxed)
+    }
+
+    pub fn render_external(
+        &mut self,
+        g: &Globals,
+        draws: &[Draw],
+        bounds: Option<&[f32; 8]>,
+    ) -> Option<(ExternalFrame, u32, u32)> {
+        if self.failed.load(Ordering::Relaxed) || draws.len() > u16::MAX as usize {
+            return None;
+        }
+        if self.external.is_none() {
+            return None;
+        }
+        let size = (
+            g.viewport[0] as u32,
+            g.viewport[1] as u32,
+            g.viewport[2] as u32,
+        );
+        self.external
+            .as_mut()?
+            .ensure_targets(&self.device, &self.layouts, size)?;
+        let reused = self.prepare(draws)?;
+        let update_shadow = self.shadow_changed(g, draws);
+        self.queue
+            .write_buffer(&self.globals, 0, bytemuck::bytes_of(g));
+
+        let frame = match self.external.as_ref()?.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
+                if let Some(ext) = self.external.as_mut() {
+                    ext.configured = (0, 0);
+                    ext.ensure_targets(&self.device, &self.layouts, size)?;
+                }
+                match self.external.as_ref()?.surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let swap_view = frame.texture.create_view(&Default::default());
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(bounds) = bounds {
+            if !self.compute || self.batches.len() != 1 || update_shadow {
+                return None;
+            }
+            let c = self
+                .culler
+                .get_or_insert_with(|| Culler::new(&self.device, &self.instance_buffer));
+            c.encode(
+                &self.queue,
+                &mut encoder,
+                Frustum {
+                    vp: g.vp,
+                    bounds: *bounds,
+                    counts: [draws.len() as u32, draws[0].index_count, 0, 0],
+                },
+            );
+        }
+        let mut calls = 0;
+        if update_shadow {
+            self.pipelines
+                .entry(SHADOW)
+                .or_insert_with(|| self.layouts.pipeline(&self.device, SHADOW));
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                depth_stencil_attachment: Some(depth(&self.shadow, StoreOp::Store)),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            calls += self.draw(&mut pass, true, None);
+        }
+        {
+            let ext = self.external.as_ref()?;
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(color(ext.color.as_ref()?))],
+                depth_stencil_attachment: Some(depth(ext.depth.as_ref()?, StoreOp::Discard)),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines[&BACKGROUND]);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.draw(0..3, 0..1);
+            pass.set_bind_group(1, &self.shadow_group, &[]);
+            calls += self.draw(&mut pass, false, bounds.and(self.culler.as_ref()));
+        }
+        {
+            let ext = self.external.as_ref()?;
+            let key = if ext.overlay.is_some() {
+                RESOLVE_OVERLAY
+            } else {
+                RESOLVE_BGRA
+            };
+            let pipeline = self
+                .pipelines
+                .entry(key)
+                .or_insert_with(|| self.layouts.pipeline(&self.device, key));
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(color(&swap_view))],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.set_bind_group(1, ext.resolve_group.as_ref()?, &[]);
+            if let Some((_, group)) = &ext.overlay {
+                pass.set_bind_group(2, group, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+        let ext_frame = self.external.as_ref()?._bridge.take_frame()?;
+        (!self.failed.load(Ordering::Relaxed)).then_some((ext_frame, calls, reused))
     }
 }
 

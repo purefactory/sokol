@@ -2,10 +2,13 @@ use crate::{ADD, BLEND, Instance, TWO_SIDED, WIRE};
 use wgpu::*;
 
 pub const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
+pub const EXTERNAL_COLOR: TextureFormat = TextureFormat::Bgra8Unorm;
 pub const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 pub const BACKGROUND: u32 = 32;
 pub const SHADOW: u32 = 64;
 pub const RESOLVE: u32 = 128;
+pub const RESOLVE_BGRA: u32 = 256;
+pub const RESOLVE_OVERLAY: u32 = 512;
 
 pub struct Layouts {
     pub globals: BindGroupLayout,
@@ -67,10 +70,14 @@ impl Layouts {
             SHADOW => ("vs_shadow", None, None),
             BACKGROUND => ("vs_full", Some("bg"), None),
             RESOLVE => ("vs_full", Some("resolve"), Some(&self.resolve)),
+            RESOLVE_BGRA => ("vs_full", Some("resolve_bgra"), Some(&self.resolve)),
+            RESOLVE_OVERLAY => ("vs_full", Some("resolve_overlay"), Some(&self.resolve)),
             _ => ("vs_mesh", Some("shade"), Some(&self.shadows)),
         };
-        let fullscreen = key == BACKGROUND || key == RESOLVE;
-        let material = (!fullscreen && key != SHADOW).then_some(&self.material);
+        let is_ext_resolve = matches!(key, RESOLVE_BGRA | RESOLVE_OVERLAY);
+        let fullscreen = key == BACKGROUND || key == RESOLVE || is_ext_resolve;
+        let material = ((!fullscreen && key != SHADOW) || key == RESOLVE_OVERLAY)
+            .then_some(&self.material);
         let groups = [Some(&self.globals), extra, material];
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
@@ -99,9 +106,13 @@ impl Layouts {
             state
         });
         let targets = [Some(ColorTargetState {
-            format: COLOR,
+            format: if is_ext_resolve { EXTERNAL_COLOR } else { COLOR },
             blend,
-            write_mask: ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE,
+            write_mask: if is_ext_resolve {
+                ColorWrites::ALL
+            } else {
+                ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE
+            },
         })];
         let wire = key & WIRE != 0;
         device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -123,7 +134,7 @@ impl Layouts {
                     .then_some(Face::Back),
                 ..Default::default()
             },
-            depth_stencil: (key != RESOLVE).then_some(DepthStencilState {
+            depth_stencil: (key != RESOLVE && !is_ext_resolve).then_some(DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(!fullscreen && !wire && blend.is_none()),
                 depth_compare: Some(if fullscreen || wire {

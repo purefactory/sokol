@@ -599,8 +599,8 @@ fn effect(mode: u32, p: vec3f, c: vec3f, t: f32) -> vec4f {
 }
 
 fn pixel(p: vec2i) -> vec4f { return textureLoad(image,p,0); }
-@fragment fn resolve(@builtin(position) coord: vec4f) -> @location(0) vec4f {
-    let p = vec2i(coord.xy);
+
+fn resolve_sample(p: vec2i) -> vec4f {
     let x = vec2i(1,0);
     let y = vec2i(0,1);
     if g.viewport.z==2 {
@@ -616,4 +616,25 @@ fn pixel(p: vec2i) -> vec4f { return textureLoad(image,p,0); }
     let b = select(d,u,abs(dot(u,weights))>abs(dot(d,weights)));
     let dx = dot(a,weights); let dy = dot(b,weights);
     return select(c,c+0.1875*(a+b),dx*dy>0 && min(abs(dx),abs(dy))>=52.0/255.0);
+}
+
+@fragment fn resolve(@builtin(position) coord: vec4f) -> @location(0) vec4f {
+    return resolve_sample(vec2i(coord.xy));
+}
+
+fn external_rgb(p: vec2i) -> vec3f {
+    if g.viewport.z < 0.5 { return pixel(p).bgr; }
+    return resolve_sample(p).bgr;
+}
+
+@fragment fn resolve_bgra(@builtin(position) coord: vec4f) -> @location(0) vec4f {
+    return vec4f(external_rgb(vec2i(coord.xy)), 1.0);
+}
+
+@fragment fn resolve_overlay(@builtin(position) coord: vec4f) -> @location(0) vec4f {
+    // The UI occupies the material slot only during the final full-screen pass.
+    let uv = coord.xy / g.viewport.xy;
+    let hud = textureLoad(albedo_map, vec2i(uv * vec2f(textureDimensions(albedo_map))), 0);
+    if hud.a == 1.0 { return vec4f(hud.bgr, 1.0); }
+    return vec4f(mix(external_rgb(vec2i(coord.xy)), hud.bgr, hud.a), 1.0);
 }

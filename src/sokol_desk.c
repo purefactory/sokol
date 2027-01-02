@@ -502,3 +502,33 @@ void ssc_release(sdesk_ctx_t* ctx) {
     ctx->pending_count--;
     ctx->acquired = false;
 }
+
+bool sdesk_enable_external_present(sdesk_ctx_t* ctx) {
+    if (!ctx || !ctx->ops || !ctx->ops->enable_external || ctx->pending_count != 0u)
+        return false;
+    return ctx->ops->enable_external(ctx->backend_state);
+}
+
+bool ssc_set_external_overlay(sdesk_ctx_t* ctx, const ssc_texture_t* overlay) {
+    if (!ctx || !ctx->ops || !ctx->ops->set_external_overlay || ctx->pending_count)
+        return false;
+    if (overlay && (!overlay->pixels || !overlay->width || !overlay->height))
+        return false;
+    return ctx->ops->set_external_overlay(ctx->backend_state, overlay);
+}
+
+bool ssc_render_external(sdesk_ctx_t* ctx, const ssc_scene_t* scene,
+                         sdesk_external_frame_t* out_frame,
+                         sdesk_frame_stats_t* out_stats) {
+    if (!ctx || !scene || !scene->nodes || !out_frame ||
+        !ctx->ops || !ctx->ops->render_external || ctx->pending_count != 0u)
+        return false;
+    if (scene->node_count > scene->node_capacity || scene->node_count > SSC_NODE_LIMIT)
+        return false;
+    sdesk_frame_stats_t stats = {0};
+    if (!ctx->ops->render_external(ctx->backend_state, scene, ctx->width, ctx->height,
+                                   out_frame, &stats))
+        return false;
+    if (out_stats) *out_stats = stats;
+    return true;
+}

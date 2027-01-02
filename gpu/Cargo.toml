@@ -14,6 +14,7 @@ crate-type = ["staticlib", "rlib"]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "vulkan-portability", "angle"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
 
 [profile.release]
 debug = false

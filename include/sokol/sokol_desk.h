@@ -80,6 +80,14 @@ typedef struct sdesk_frame_stats {
                                 * the counts above still describe that image */
 } sdesk_frame_stats_t;
 
+typedef struct sdesk_external_frame {
+    uint64_t ext_id;   /* opaque 64-bit GPU handle (e.g. kwvk token<<32 | export_id) */
+    uint32_t width;    /* GPU texture width in pixels */
+    uint32_t height;   /* GPU texture height in pixels */
+    uint32_t fourcc;   /* DRM fourcc (e.g. 'XR24', 'AR24') */
+    uint32_t flags;    /* bit 0 = y_invert */
+} sdesk_external_frame_t;
+
 typedef struct sdesk_ctx sdesk_ctx_t;
 
 /* ---- Hardware probe & backend discovery ---------------------------------- */
